@@ -40,7 +40,9 @@ $Pages = @(
     @{ File = 'device.md';       Wiki = 'Лампа-и-протокол';          Title = 'Лампа и протокол' }
     @{ File = 'architecture.md'; Wiki = 'Устройство-кода-и-сборка';  Title = 'Устройство кода и сборка' }
 )
-$NavPattern = '(?s)<!-- nav -->.*?<!-- /nav -->'
+# Блок навигации: метки только на отдельных строках. Упоминание меток в тексте (например, в `коде`)
+# блоком не считается и не трогается.
+$NavPattern = '(?ms)^<!-- nav -->[ \t]*\n.*?\n<!-- /nav -->[ \t]*$'
 
 function Read-Text([string]$path) { [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) }
 function Write-Text([string]$path, [string]$text) { [IO.File]::WriteAllText($path, $text, $Utf8) }
@@ -65,7 +67,12 @@ function Update-Nav {
         $block = "<!-- nav -->`n---`n`n" + ($parts -join ' · ') + "`n<!-- /nav -->"
 
         $text = (Read-Text $path) -replace "`r`n", "`n"
-        if ($text -match $NavPattern) { $new = [regex]::Replace($text, $NavPattern, { param($m) $block }) }
+        $found = [regex]::Matches($text, $NavPattern)
+        if ($found.Count -gt 1) { Write-Warning "docs/$($Pages[$i].File): блоков навигации $($found.Count), обновляется последний." }
+        if ($found.Count -gt 0) {
+            $m = $found[$found.Count - 1]
+            $new = $text.Substring(0, $m.Index) + $block + $text.Substring($m.Index + $m.Length)
+        }
         else { $new = $text.TrimEnd() + "`n`n" + $block + "`n" }
         if ($new -ne $text) { Write-Text $path $new; "обновлено: docs/$($Pages[$i].File)" }
     }
