@@ -7,6 +7,6 @@ $out = Join-Path $root 'LightBar.exe'
 & $csc /nologo /target:winexe /platform:x86 /optimize+ /codepage:65001 `
     /out:"$out" `
     /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll `
-    "$root\src\LightBarCore.cs" "$root\src\LightBarApp.cs"
+    (Get-ChildItem "$root\src\*.cs" | ForEach-Object FullName)
 if ($LASTEXITCODE -ne 0) { throw "Сборка не удалась (код $LASTEXITCODE)" }
 "Собрано: $out"

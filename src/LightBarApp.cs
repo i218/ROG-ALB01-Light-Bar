@@ -51,6 +51,9 @@ namespace LightBar
         public bool OffOnSleep = true;
         public bool FadeEnabled = true;   // плавное включение/выключение
         public int FadeMs = 350;
+        public bool ApiEnabled = false;   // локальный HTTP API на 127.0.0.1
+        public int ApiPort = 47370;
+        public List<ApiKeyData> ApiKeys = new List<ApiKeyData>();
         public string Serial = "";
         public List<PresetData> Presets = new List<PresetData>();
 
@@ -70,6 +73,8 @@ namespace LightBar
             catch { s = null; }
             if (s == null) s = new AppSettings();
             if (s.Presets == null || s.Presets.Count == 0) s.Presets = DefaultPresets();
+            if (s.ApiKeys == null) s.ApiKeys = new List<ApiKeyData>();
+            if (s.ApiPort < 1024 || s.ApiPort > 65535) s.ApiPort = 47370;
             if (!File.Exists(FilePath)) s.Save();
             return s;
         }
@@ -230,34 +235,63 @@ namespace LightBar
             return s != null && s.IsDark;
         }
 
+        public int DefaultFade { get { return Fade; } }
+        public AppSettings Settings { get { return settings; } }
+        public void Notify() { Raise(); }
+
         public void TogglePower()
         {
             LightState cur = ReadState();
             if (cur == null) return;
-            if (cur.IsDark)
+            if (cur.IsDark) TurnOn(cur, Fade); else TurnOff(cur, Fade);
+        }
+
+        public bool TurnOn(int fadeMs)
+        {
+            LightState cur = ReadState();
+            return cur != null && TurnOn(cur, fadeMs);
+        }
+
+        public bool TurnOff(int fadeMs)
+        {
+            LightState cur = ReadState();
+            return cur != null && TurnOff(cur, fadeMs);
+        }
+
+        bool TurnOn(LightState cur, int fadeMs)
+        {
+            if (!cur.IsDark) return true;
+            LightState target = manualSaved;
+            if (target == null || target.IsDark)
             {
-                LightState target = manualSaved;
-                if (target == null || target.IsDark)
-                {
-                    PresetData p = settings.Presets.Count > 0 ? settings.Presets[0] : new PresetData("", 60, 5000, RgbEffect.Off, 0, 0, 0);
-                    target = p.ToState();
-                }
-                Run(delegate(LightBarDevice d) { d.FadeTo(cur, target, Fade); });
-                manualSaved = null;
+                PresetData p = settings.Presets.Count > 0 ? settings.Presets[0] : new PresetData("", 60, 5000, RgbEffect.Off, 0, 0, 0);
+                target = p.ToState();
             }
-            else
-            {
-                manualSaved = cur;
-                Run(delegate(LightBarDevice d) { d.FadeTo(cur, Dark(), Fade); });
-            }
+            bool ok = Run(delegate(LightBarDevice d) { d.FadeTo(cur, target, fadeMs); });
+            if (ok) manualSaved = null;
             Raise();
+            return ok;
+        }
+
+        bool TurnOff(LightState cur, int fadeMs)
+        {
+            if (!cur.IsDark) manualSaved = cur;
+            bool ok = Run(delegate(LightBarDevice d) { d.FadeTo(cur, Dark(), fadeMs); });
+            Raise();
+            return ok;
+        }
+
+        public bool ApplyState(LightState target, int fadeMs)
+        {
+            bool ok = Run(delegate(LightBarDevice d) { d.FadeTo(target, fadeMs); });
+            if (ok) manualSaved = null;
+            Raise();
+            return ok;
         }
 
         public void ApplyPreset(PresetData p)
         {
-            LightState s = p.ToState();
-            if (Run(delegate(LightBarDevice d) { d.FadeTo(s, Fade); })) manualSaved = null;
-            Raise();
+            ApplyState(p.ToState(), Fade);
         }
 
         // ---------- автоматизация: блокировка и сон ----------
@@ -363,8 +397,10 @@ namespace LightBar
         ComboBox cmbEffect, cmbPreset;
         Button btnColor, btnPower;
         Panel pnlSwatch;
-        CheckBox chkTray, chkAutostart, chkOffLock, chkOffSleep, chkFade;
-        NumericUpDown numFade;
+        CheckBox chkTray, chkAutostart, chkOffLock, chkOffSleep, chkFade, chkApi;
+        NumericUpDown numFade, numPort;
+        Label lblApi;
+        readonly ApiServer api;
 
         Color rgbColor = Color.Red;
         bool updatingUi, exiting;
@@ -380,6 +416,7 @@ namespace LightBar
             lamp = new LampController(s);
             lamp.Changed += delegate { if (IsHandleCreated) BeginInvoke((MethodInvoker)RefreshFromLamp); };
             startHidden = startInTray;
+            api = new ApiServer(new ApiHandler(lamp, this).Handle);
 
             Text = "LightBar — ROG Aura Monitor Light Bar";
             Icon = iconOn;
@@ -451,6 +488,19 @@ namespace LightBar
             chkTray.CheckedChanged += onSet; chkAutostart.CheckedChanged += onSet;
             chkOffLock.CheckedChanged += onSet; chkOffSleep.CheckedChanged += onSet;
             chkFade.CheckedChanged += onSet; numFade.ValueChanged += onSet;
+
+            GroupBox gApi = Group("API", ref y, 78);
+            chkApi = Check(gApi, "Локальный API: http://127.0.0.1:", 22, settings.ApiEnabled);
+            chkApi.Width = 200;
+            numPort = new NumericUpDown { Left = 214, Top = 22, Width = 70, Minimum = 1024, Maximum = 65535, Value = settings.ApiPort };
+            gApi.Controls.Add(numPort);
+            Button btnKeys = new Button { Text = "Ключи…", Left = 312, Top = 21, Width = 100 };
+            btnKeys.Click += delegate { using (KeysForm f = new KeysForm(settings, delegate { UpdateApi(); })) f.ShowDialog(this); };
+            gApi.Controls.Add(btnKeys);
+            lblApi = new Label { Left = 12, Top = 52, Width = 400, ForeColor = SystemColors.GrayText };
+            gApi.Controls.Add(lblApi);
+            chkApi.CheckedChanged += onSet;
+            numPort.ValueChanged += onSet;
 
             btnPower = new Button { Text = "Выключить лампу", Left = 10, Top = y + 4, Width = 160, Height = 30 };
             btnPower.Click += delegate { lamp.TogglePower(); };
@@ -555,6 +605,7 @@ namespace LightBar
             {
                 if (settings.StartWithWindows) Autostart.Apply(true);   // обновить путь, если exe переместили
                 lamp.Connect();
+                UpdateApi();
                 if (startHidden && !settings.TrayEnabled) WindowState = FormWindowState.Minimized;
             });
         }
@@ -580,6 +631,7 @@ namespace LightBar
         {
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            api.Stop();
             tray.Visible = false;
             tray.Dispose();
             base.OnFormClosed(e);
@@ -752,19 +804,7 @@ namespace LightBar
             RebuildPresetList();
         }
 
-        string Prompt(string text, string value)
-        {
-            using (Form f = new Form { Text = "LightBar", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(300, 96), MinimizeBox = false, MaximizeBox = false, Font = Font })
-            {
-                Label l = new Label { Text = text, Left = 10, Top = 10, Width = 280 };
-                TextBox tb = new TextBox { Text = value, Left = 10, Top = 32, Width = 280 };
-                Button ok = new Button { Text = "OK", Left = 130, Top = 62, Width = 75, DialogResult = DialogResult.OK };
-                Button cancel = new Button { Text = "Отмена", Left = 215, Top = 62, Width = 75, DialogResult = DialogResult.Cancel };
-                f.Controls.AddRange(new Control[] { l, tb, ok, cancel });
-                f.AcceptButton = ok; f.CancelButton = cancel;
-                return f.ShowDialog(this) == DialogResult.OK ? tb.Text.Trim() : null;
-            }
-        }
+        string Prompt(string text, string value) { return Dialogs.Prompt(this, text, value); }
 
         // ---------------- настройки ----------------
         void OnSettingsUi()
@@ -777,10 +817,31 @@ namespace LightBar
             settings.FadeEnabled = chkFade.Checked;
             settings.FadeMs = (int)numFade.Value;
             numFade.Enabled = chkFade.Checked;
+            settings.ApiEnabled = chkApi.Checked;
+            settings.ApiPort = (int)numPort.Value;
             settings.Save();
             tray.Visible = settings.TrayEnabled;
             if (autostartChanged) Autostart.Apply(settings.StartWithWindows);
             lamp.OnSettingsChanged();
+            UpdateApi();
+        }
+
+        void UpdateApi()
+        {
+            api.SetKeys(settings.ApiKeys);
+            if (!settings.ApiEnabled)
+            {
+                api.Stop();
+                lblApi.Text = "API выключен";
+            }
+            else
+            {
+                if (!api.Running || api.Port != settings.ApiPort) api.Start(settings.ApiPort);
+                if (!api.Running) lblApi.Text = "Не удалось запустить API: " + api.LastError;
+                else if (settings.ApiKeys.Count == 0) lblApi.Text = "API работает, но ключей нет: все запросы отклоняются";
+                else lblApi.Text = string.Format("Работает: http://127.0.0.1:{0}/api · ключей: {1}", api.Port, settings.ApiKeys.Count);
+            }
+            numPort.Enabled = true;
         }
     }
 
