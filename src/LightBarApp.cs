@@ -49,6 +49,8 @@ namespace LightBar
         public bool StartWithWindows = false;
         public bool OffOnLock = true;
         public bool OffOnSleep = true;
+        public bool FadeEnabled = true;   // плавное включение/выключение
+        public int FadeMs = 350;
         public string Serial = "";
         public List<PresetData> Presets = new List<PresetData>();
 
@@ -159,6 +161,10 @@ namespace LightBar
             reconnectTimer.Tick += delegate { OnReconnectTick(); };
         }
 
+        int Fade { get { return settings.FadeEnabled ? Math.Max(0, Math.Min(3000, settings.FadeMs)) : 0; } }
+
+        static LightState Dark() { return new LightState { Effect = RgbEffect.Off }; }
+
         public bool Connected { get { return dev != null; } }
         public LightBarDevice Device { get { return dev; } }
         public bool IsAutoOff { get { return autoOff; } }
@@ -236,13 +242,13 @@ namespace LightBar
                     PresetData p = settings.Presets.Count > 0 ? settings.Presets[0] : new PresetData("", 60, 5000, RgbEffect.Off, 0, 0, 0);
                     target = p.ToState();
                 }
-                Run(delegate(LightBarDevice d) { d.Apply(target); });
+                Run(delegate(LightBarDevice d) { d.FadeTo(cur, target, Fade); });
                 manualSaved = null;
             }
             else
             {
                 manualSaved = cur;
-                Run(delegate(LightBarDevice d) { d.TurnOff(); });
+                Run(delegate(LightBarDevice d) { d.FadeTo(cur, Dark(), Fade); });
             }
             Raise();
         }
@@ -250,7 +256,7 @@ namespace LightBar
         public void ApplyPreset(PresetData p)
         {
             LightState s = p.ToState();
-            if (Run(delegate(LightBarDevice d) { d.Apply(s); })) manualSaved = null;
+            if (Run(delegate(LightBarDevice d) { d.FadeTo(s, Fade); })) manualSaved = null;
             Raise();
         }
 
@@ -276,7 +282,7 @@ namespace LightBar
                 autoSaved = cur;
                 autoOff = true;
                 pendingRestore = null;
-                Run(delegate(LightBarDevice d) { d.TurnOff(); });
+                Run(delegate(LightBarDevice d) { d.FadeTo(cur, Dark(), Fade); });
                 Status = "Лампа погашена автоматически (" + (suspended ? "сон" : "блокировка") + ")";
                 Raise();
             }
@@ -296,7 +302,7 @@ namespace LightBar
             LightState s = pendingRestore;
             // после сна USB может появиться не сразу — пробуем до ~30 секунд
             dev = null;
-            if (Run(delegate(LightBarDevice d) { d.Apply(s); }))
+            if (Run(delegate(LightBarDevice d) { d.FadeTo(s, Fade); }))
             {
                 pendingRestore = null;
                 Connect();
@@ -357,7 +363,8 @@ namespace LightBar
         ComboBox cmbEffect, cmbPreset;
         Button btnColor, btnPower;
         Panel pnlSwatch;
-        CheckBox chkTray, chkAutostart, chkOffLock, chkOffSleep;
+        CheckBox chkTray, chkAutostart, chkOffLock, chkOffSleep, chkFade;
+        NumericUpDown numFade;
 
         Color rgbColor = Color.Red;
         bool updatingUi, exiting;
@@ -430,14 +437,20 @@ namespace LightBar
             btnDel.Click += delegate { DeletePreset(); };
             cmbPreset.DoubleClick += delegate { ApplySelectedPreset(); };
 
-            GroupBox gSet = Group("Настройки", ref y, 118);
+            GroupBox gSet = Group("Настройки", ref y, 142);
             chkTray = Check(gSet, "Иконка в трее (крестик сворачивает в трей)", 22, settings.TrayEnabled);
             chkAutostart = Check(gSet, "Запускать вместе с Windows", 44, settings.StartWithWindows);
             chkOffLock = Check(gSet, "Гасить лампу при блокировке ПК", 66, settings.OffOnLock);
             chkOffSleep = Check(gSet, "Гасить лампу при сне ПК", 88, settings.OffOnSleep);
+            chkFade = Check(gSet, "Плавное включение и выключение, мс:", 110, settings.FadeEnabled);
+            chkFade.Width = 250;
+            numFade = new NumericUpDown { Left = 266, Top = 110, Width = 70, Minimum = 50, Maximum = 3000, Increment = 50,
+                                          Value = Math.Max(50, Math.Min(3000, settings.FadeMs)), Enabled = settings.FadeEnabled };
+            gSet.Controls.Add(numFade);
             EventHandler onSet = delegate { OnSettingsUi(); };
             chkTray.CheckedChanged += onSet; chkAutostart.CheckedChanged += onSet;
             chkOffLock.CheckedChanged += onSet; chkOffSleep.CheckedChanged += onSet;
+            chkFade.CheckedChanged += onSet; numFade.ValueChanged += onSet;
 
             btnPower = new Button { Text = "Выключить лампу", Left = 10, Top = y + 4, Width = 160, Height = 30 };
             btnPower.Click += delegate { lamp.TogglePower(); };
@@ -673,8 +686,9 @@ namespace LightBar
 
         void RefreshPowerState()
         {
+            // считаем по ползункам, а не читаем лампу: полное чтение занимает ~50 мс и тормозит ползунки
             lblStatus.Text = lamp.Status;
-            bool dark = lamp.IsLampDark();
+            bool dark = trkBright.Value == 0 && cmbEffect.SelectedIndex <= 0;
             btnPower.Text = dark ? "Включить лампу" : "Выключить лампу";
             tray.Icon = dark ? iconOff : iconOn;
         }
@@ -760,6 +774,9 @@ namespace LightBar
             settings.StartWithWindows = chkAutostart.Checked;
             settings.OffOnLock = chkOffLock.Checked;
             settings.OffOnSleep = chkOffSleep.Checked;
+            settings.FadeEnabled = chkFade.Checked;
+            settings.FadeMs = (int)numFade.Value;
+            numFade.Enabled = chkFade.Checked;
             settings.Save();
             tray.Visible = settings.TrayEnabled;
             if (autostartChanged) Autostart.Apply(settings.StartWithWindows);

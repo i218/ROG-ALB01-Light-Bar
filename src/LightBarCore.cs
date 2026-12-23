@@ -244,5 +244,79 @@ namespace LightBar
                 SendRgb(RgbEffect.Off, 0, 0, 0);
             }
         }
+
+        // ---------- плавные переходы ----------
+        const double Gamma = 2.2;      // переход идёт в перцептивной шкале, чтобы угасание выглядело равномерным
+        const int StepMs = 12;         // запись белого ~3 мс, белого с RGB ~6 мс
+
+        static bool HasColor(RgbEffect fx)
+        {
+            return fx == RgbEffect.Static || fx == RgbEffect.Breath || fx == RgbEffect.Strobe;
+        }
+
+        static byte Mix(byte a, byte b, double t)
+        {
+            if (a == b) return a;
+            double pa = Math.Pow(a / 255.0, 1.0 / Gamma), pb = Math.Pow(b / 255.0, 1.0 / Gamma);
+            double v = Math.Pow(pa + (pb - pa) * t, Gamma) * 255.0;
+            return (byte)Math.Max(0, Math.Min(255, Math.Round(v)));
+        }
+
+        /// <summary>Плавный переход из текущего состояния лампы в target.</summary>
+        public void FadeTo(LightState target, int durationMs)
+        {
+            lock (Sync) FadeTo(GetState(), target, durationMs);
+        }
+
+        /// <summary>
+        /// Плавный переход from → target за durationMs. Белый и статичный цвет RGB меняются по шагам;
+        /// анимированные эффекты на время перехода замирают (или выключаются), а целевой эффект
+        /// включается в конце. Каждый шаг: сначала белый, потом RGB.
+        /// </summary>
+        public void FadeTo(LightState from, LightState target, int durationMs)
+        {
+            if (target.Cold + target.Warm > MaxWhiteSum) throw new LightBarException("Сумма белых каналов больше лимита");
+            lock (Sync)
+            {
+                if (durationMs <= 0 || from == null) { Apply(target); return; }
+
+                // цвет RGB на старте и в конце перехода (эффекты без цвета считаем чёрными)
+                byte r0 = 0, g0 = 0, b0 = 0, r1 = 0, g1 = 0, b1 = 0;
+                if (HasColor(from.Effect)) { r0 = from.R; g0 = from.G; b0 = from.B; }
+                if (HasColor(target.Effect)) { r1 = target.R; g1 = target.G; b1 = target.B; }
+                bool sameEffect = from.Effect == target.Effect && r0 == r1 && g0 == g1 && b0 == b1;
+                bool rgbAnimates = !sameEffect && (r0 + g0 + b0 + r1 + g1 + b1) > 0;
+
+                // анимированный эффект на старте «замораживаем» в статичный цвет, иначе он мешает переходу
+                if (!sameEffect && from.Effect != RgbEffect.Static && from.Effect != RgbEffect.Off)
+                {
+                    Check("SetCtLight", Native.SLB_SetCtLight(Serial, from.Cold, from.Warm));
+                    SendRgb(RgbEffect.Static, r0, g0, b0);
+                }
+
+                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+                while (true)
+                {
+                    double t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / durationMs);
+                    double e = t * t * (3 - 2 * t);   // smoothstep: мягкий старт и финиш
+                    byte c = Mix(from.Cold, target.Cold, e), w = Mix(from.Warm, target.Warm, e);
+                    if (c + w > MaxWhiteSum) w = (byte)(MaxWhiteSum - c);
+                    Check("SetCtLight", Native.SLB_SetCtLight(Serial, c, w));
+                    if (rgbAnimates)
+                        Check("SetRgbEffectStatic", Native.SLB_SetRgbEffectStatic(Serial, Mix(r0, r1, e), Mix(g0, g1, e), Mix(b0, b1, e)));
+                    if (t >= 1.0) break;
+                    System.Threading.Thread.Sleep(StepMs);
+                }
+
+                // финальное состояние точно, включая целевой эффект
+                Apply(target);
+            }
+        }
+
+        public void FadeOut(int durationMs)
+        {
+            LightState dark = new LightState { Effect = RgbEffect.Off };
+            FadeTo(dark, durationMs);
+        }
     }
 }

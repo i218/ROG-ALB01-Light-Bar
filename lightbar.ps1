@@ -29,6 +29,7 @@ param(
     [ValidateSet('off', 'static', 'breath', 'strobe', 'cycle', 'rainbow')] [string]$Effect = 'static',
     [ValidateRange(0, 255)] [int]$Cold = 0,
     [ValidateRange(0, 255)] [int]$Warm = 0,
+    [ValidateRange(0, 3000)] [int]$Fade = 350,   # плавность для off и preset, мс (0 — мгновенно)
     [string]$Serial
 )
 $ErrorActionPreference = 'Stop'
@@ -68,7 +69,7 @@ switch ($Command) {
     'white' { $dev.SetWhite($Brightness, $Kelvin); "Белый: $Brightness %, $Kelvin K" }
     'raw'   { $dev.SetWhiteChannels([byte]$Cold, [byte]$Warm); "Белый: каналы 6500K=$Cold 2700K=$Warm" }
     'rgb'   { $dev.SetRgb([LightBar.RgbEffect]$fxMap[$Effect], [byte]$R, [byte]$G, [byte]$B); "RGB: $Effect $R,$G,$B" }
-    'off'   { $dev.TurnOff(); 'Лампа выключена.' }
+    'off'   { $dev.FadeOut($Fade); 'Лампа выключена.' }
     'preset' {
         $list = @(Get-Presets)
         if (-not $Preset) { 'Пресеты: ' + (($list | ForEach-Object Name) -join ', '); break }
@@ -77,7 +78,7 @@ switch ($Command) {
         $st = New-Object LightBar.LightState
         $c = [byte]0; $w = [byte]0; [LightBar.LightBarDevice]::WhiteToChannels($p.Brightness, $p.Kelvin, [ref]$c, [ref]$w)
         $st.Cold = $c; $st.Warm = $w; $st.Effect = [LightBar.RgbEffect]$p.Effect; $st.R = $p.R; $st.G = $p.G; $st.B = $p.B
-        $dev.Apply($st)
+        $dev.FadeTo($st, $Fade)
         "Пресет «$($p.Name)»: $($p.Brightness) %, $($p.Kelvin) K, RGB $($p.Effect)"
     }
 }
