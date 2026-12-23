@@ -13,11 +13,11 @@
 ## Быстрый старт
 
 ```powershell
-.\build.ps1        # собрать LightBar.exe (x86); нужен только .NET Framework 4, он есть в Windows
+.\build.ps1        # собрать LightBar.exe; нужен только .NET Framework 4, он есть в Windows
 .\LightBar.exe     # окно; с /tray — сразу в трей
 ```
 
-Рядом с `LightBar.exe` должна лежать `ScreenLightBarHid.dll`: 32-битная DLL ASUS из DisplayWidget Center. Она есть в репозитории.
+LightBar общается с лампой напрямую по USB HID. Программы и DLL ASUS не нужны.
 
 ```powershell
 .\lightbar.ps1 status
@@ -38,5 +38,5 @@ Invoke-RestMethod http://127.0.0.1:47370/api/toggle -Method Post -Headers $h
 | [Руководство пользователя](docs/user-guide.md) | окно, трей, пресеты, автоматика, настройки, `settings.json`, неполадки |
 | [HTTP API](docs/api.md) | ключи, безопасность, все команды, ошибки, примеры для PowerShell, curl, AutoHotkey, Python |
 | [Командная строка](docs/cli.md) | `lightbar.ps1` |
-| [Лампа и протокол](docs/device.md) | USB, функции DLL, формула белого, особенности RGB, замеры |
+| [Лампа и протокол](docs/device.md) | USB HID-протокол, формула белого, особенности RGB, замеры |
 | [Устройство кода и сборка](docs/architecture.md) | файлы, слои, потоки, сборка, ограничения C# 5 |

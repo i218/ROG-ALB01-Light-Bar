@@ -1,5 +1,5 @@
 // LightBar Control: окно + иконка в трее + автоматизация для ROG Aura Monitor Light Bar.
-// C# 5, WinForms, x86. Настройки хранятся в settings.json рядом с exe.
+// C# 5, WinForms, AnyCPU. Настройки хранятся в settings.json рядом с exe.
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -305,8 +305,17 @@ namespace LightBar
 
         void Raise() { if (Changed != null) Changed(this, EventArgs.Empty); }
 
+        /// <summary>Закрыть текущее подключение (дескриптор HID), например после ошибки.</summary>
+        void DropDevice()
+        {
+            if (dev == null) return;
+            try { dev.Dispose(); } catch { }
+            dev = null;
+        }
+
         public bool Connect()
         {
+            DropDevice();
             try
             {
                 dev = LightBarDevice.Find(settings.Serial);
@@ -334,7 +343,7 @@ namespace LightBar
                 catch (Exception ex)
                 {
                     Status = "Ошибка: " + ex.Message;
-                    dev = null;
+                    DropDevice();
                 }
             }
             reconnectTimer.Start();
@@ -463,12 +472,12 @@ namespace LightBar
         {
             if (pendingRestore == null) return;
             LightState s = pendingRestore;
-            // после сна USB может появиться не сразу — пробуем до ~30 секунд
-            dev = null;
+            // после сна USB может появиться не сразу — пробуем до ~30 секунд; старый дескриптор после сна недействителен
+            DropDevice();
             if (Run(delegate(LightBarDevice d) { d.FadeTo(s, Fade); }))
             {
                 pendingRestore = null;
-                Connect();
+                Raise();   // Run уже подключился заново: статус и окно обновятся
             }
             else if (++restoreAttempts < 15) reconnectTimer.Start();
             else { pendingRestore = null; Status = "Не удалось восстановить свет после сна/блокировки"; }
@@ -999,17 +1008,6 @@ namespace LightBar
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-
-                if (IntPtr.Size != 4)
-                {
-                    MessageBox.Show("Нужна 32-битная сборка (x86): DLL лампы 32-битная.", "LightBar");
-                    return;
-                }
-                if (!File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ScreenLightBarHid.dll")))
-                {
-                    MessageBox.Show("Рядом с программой нет ScreenLightBarHid.dll.", "LightBar");
-                    return;
-                }
 
                 AppSettings settings = AppSettings.Load();
                 MainForm form = new MainForm(settings, startInTray);

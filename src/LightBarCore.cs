@@ -1,23 +1,21 @@
 // Ядро управления ROG Aura Monitor Light Bar (ALB01, USB 0B05:1AC8).
-// Работает через ScreenLightBarHid.dll (32-битная, из DisplayWidget Center), которая
-// должна лежать рядом с exe или быть заранее загружена через LoadLibrary.
-// Процесс обязан быть 32-битным (x86).
-// Написано под C# 5 (csc из .NET Framework 4).
+// Говорит с лампой напрямую HID-отчётами (см. docs/device.md), DLL производителя не нужна.
+// Работает в 32- и 64-битном процессе. Написано под C# 5 (csc из .NET Framework 4).
 using System;
-using System.Runtime.InteropServices;
+using System.Collections.Generic;
+using System.Text;
 
 namespace LightBar
 {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 1)]
     public struct DeviceInfo
     {
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string DevicePath;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string ProductName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string ModelName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Manufacturer;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string SerialNumber;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string BootloaderVersion;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string FirmwareVersion;
+        public string DevicePath;
+        public string ProductName;
+        public string ModelName;
+        public string Manufacturer;
+        public string SerialNumber;
+        public string BootloaderVersion;
+        public string FirmwareVersion;
         public byte ReportId;
     }
 
@@ -59,25 +57,7 @@ namespace LightBar
         public LightBarException(string message) : base(message) { Code = -1; }
     }
 
-    internal static class Native
-    {
-        const string Dll = "ScreenLightBarHid.dll";
-        const CallingConvention CC = CallingConvention.Cdecl;
-
-        [DllImport(Dll, CallingConvention = CC)] public static extern int SLB_EnumDevices(IntPtr[] deviceArray, int vendorId, int productId, ref int deviceNum);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_SetCtLight(string sn, byte ct6500K, byte ct2700K);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_GetCtLight(string sn, out byte ct6500K, out byte ct2700K);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_GetRgbLight(string sn, out byte r, out byte g, out byte b);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_GetRgbEffectID(string sn, out byte effectId);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_GetOverPowerState(string sn, out byte overPower);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_SetRgbEffectStatic(string sn, byte r, byte g, byte b);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_SetRgbEffectBreath(string sn, byte r, byte g, byte b);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_SetRgbEffectStrobe(string sn, byte r, byte g, byte b);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_SetRgbEffectCycle(string sn);
-        [DllImport(Dll, CallingConvention = CC, CharSet = CharSet.Unicode)] public static extern int SLB_SetRgbEffectRainbow(string sn);
-    }
-
-    public class LightBarDevice
+    public class LightBarDevice : IDisposable
     {
         public const int VendorId = 0x0B05;
         public const int ProductId = 0x1AC8;
@@ -85,51 +65,132 @@ namespace LightBar
         public const int MaxWhiteSum = 178;                   // floor(0.7 * 255)
         public const int MinKelvin = 2700, MaxKelvin = 6500;
 
+        // ---------- протокол (docs/device.md) ----------
+        const byte ReportId = 0xEC;
+        const int ReportLength = 65;                          // Report ID + 64 байта
+        const byte CmdSet = 0x35;                             // установить свет зоны
+        const byte CmdGetLight = 0x31;                        // прочитать свет зоны
+        const byte CmdGetEffect = 0x32;                       // прочитать эффект RGB
+        const byte CmdGetOverPower = 0x42;
+        const byte CmdBootloader = 0x01, CmdFirmware = 0x02, CmdModel = 0x08;
+        const byte ReadFlag = 0x80;                           // второй отчёт запроса: команда | 0x80
+        const byte ZoneRgb = 0, ZoneWhite = 1;
+        const int ReplyTimeoutMs = 500;
+
         static readonly object Sync = new object();
 
         public readonly DeviceInfo Info;
+        readonly HidDevice hid;
         public string Serial { get { return Info.SerialNumber; } }
 
-        LightBarDevice(DeviceInfo info) { Info = info; }
+        LightBarDevice(HidDevice h)
+        {
+            hid = h;
+            DeviceInfo i = new DeviceInfo();
+            i.DevicePath = h.Path;
+            i.ProductName = h.GetProduct();
+            i.Manufacturer = h.GetManufacturer();
+            i.SerialNumber = h.GetSerial();
+            i.ModelName = QueryString(CmdModel);
+            i.BootloaderVersion = QueryString(CmdBootloader);
+            i.FirmwareVersion = QueryString(CmdFirmware);
+            i.ReportId = ReportId;
+            Info = i;
+        }
+
+        public void Dispose() { lock (Sync) hid.Dispose(); }
 
         // ---------- поиск ----------
-        public static DeviceInfo[] Enumerate()
+        /// <summary>Открыть все лампы: HID-интерфейс с VID/PID лампы и 65-байтными отчётами.</summary>
+        static List<LightBarDevice> OpenAll(string serial, bool firstOnly)
         {
+            List<LightBarDevice> res = new List<LightBarDevice>();
+            Exception lastError = null;
             lock (Sync)
             {
-                int n = 0;
-                Native.SLB_EnumDevices(null, VendorId, ProductId, ref n);
-                if (n <= 0) return new DeviceInfo[0];
-                int size = Marshal.SizeOf(typeof(DeviceInfo));
-                IntPtr[] buf = new IntPtr[n];
-                try
+                foreach (string path in HidDevice.FindPaths(VendorId, ProductId))
                 {
-                    for (int i = 0; i < n; i++) buf[i] = Marshal.AllocHGlobal(size);
-                    Native.SLB_EnumDevices(buf, VendorId, ProductId, ref n);
-                    DeviceInfo[] res = new DeviceInfo[Math.Min(n, buf.Length)];
-                    for (int i = 0; i < res.Length; i++) res[i] = (DeviceInfo)Marshal.PtrToStructure(buf[i], typeof(DeviceInfo));
-                    return res;
-                }
-                finally
-                {
-                    foreach (IntPtr p in buf) if (p != IntPtr.Zero) Marshal.FreeHGlobal(p);
+                    HidDevice h = null;
+                    try
+                    {
+                        h = HidDevice.Open(path);
+                        if (h.OutputLength != ReportLength || h.InputLength != ReportLength) { h.Dispose(); continue; }
+                        LightBarDevice d = new LightBarDevice(h);
+                        h = null;
+                        if (!string.IsNullOrEmpty(serial) && !string.Equals(d.Serial, serial, StringComparison.OrdinalIgnoreCase)) { d.Dispose(); continue; }
+                        res.Add(d);
+                        if (firstOnly) break;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastError = ex;
+                        if (h != null) h.Dispose();
+                    }
                 }
             }
+            if (res.Count == 0 && lastError != null) throw lastError;   // лампа есть, но открыть не вышло — показать причину
+            return res;
+        }
+
+        public static DeviceInfo[] Enumerate()
+        {
+            List<DeviceInfo> res = new List<DeviceInfo>();
+            foreach (LightBarDevice d in OpenAll(null, false)) { res.Add(d.Info); d.Dispose(); }
+            return res.ToArray();
         }
 
         /// <summary>Первая лампа (или с заданным серийным номером); null, если не найдена.</summary>
         public static LightBarDevice Find(string serial)
         {
-            foreach (DeviceInfo d in Enumerate())
-                if (string.IsNullOrEmpty(serial) || string.Equals(d.SerialNumber, serial, StringComparison.OrdinalIgnoreCase))
-                    return new LightBarDevice(d);
-            return null;
+            List<LightBarDevice> l = OpenAll(serial, true);
+            return l.Count > 0 ? l[0] : null;
         }
 
-        static void Check(string what, int rc)
+        // ---------- обмен ----------
+        byte[] NewReport()
         {
-            if (rc != 0) throw new LightBarException(what, rc);
+            byte[] r = new byte[ReportLength];
+            r[0] = ReportId;
+            return r;
         }
+
+        /// <summary>EC 35 zone 00 00 mode 00 00 01 a b c</summary>
+        void Send(byte zone, byte mode, byte a, byte b, byte c)
+        {
+            byte[] r = NewReport();
+            r[1] = CmdSet; r[2] = zone; r[5] = mode; r[8] = 0x01;
+            r[9] = a; r[10] = b; r[11] = c;
+            hid.SetOutputReport(r);
+        }
+
+        /// <summary>Запрос: очистить очередь, отправить «cmd arg» и «cmd|0x80 arg», дождаться ответа «EC cmd …».</summary>
+        byte[] Query(byte cmd, byte arg)
+        {
+            hid.FlushQueue();
+            byte[] r = NewReport();
+            r[1] = cmd; r[2] = arg;
+            hid.SetOutputReport(r);
+            r[1] = (byte)(cmd | ReadFlag);
+            hid.SetOutputReport(r);
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(ReplyTimeoutMs);
+            while (true)
+            {
+                int left = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+                byte[] a = left > 0 ? hid.ReadReport(left) : null;
+                if (a == null) throw new LightBarException(string.Format("Лампа не ответила на запрос 0x{0:X2}", cmd));
+                if (a.Length >= ReportLength && a[0] == ReportId && a[1] == cmd) return a;
+            }
+        }
+
+        string QueryString(byte cmd)
+        {
+            byte[] a = Query(cmd, 0);
+            int end = 2;
+            while (end < a.Length && a[end] != 0) end++;
+            return Encoding.ASCII.GetString(a, 2, end - 2);
+        }
+
+        void WriteWhite(byte cold, byte warm) { Send(ZoneWhite, 1, cold, warm, 0); }
 
         // ---------- пересчёт белого ----------
         // Та же формула, что ScreenLightBarHid.ComputeCtValues в DisplayWidget Center (gamma = 1, gain = 1):
@@ -163,23 +224,18 @@ namespace LightBar
             lock (Sync)
             {
                 LightState s = new LightState();
-                byte e;
-                Check("GetCtLight", Native.SLB_GetCtLight(Serial, out s.Cold, out s.Warm));
-                Check("GetRgbLight", Native.SLB_GetRgbLight(Serial, out s.R, out s.G, out s.B));
-                Check("GetRgbEffectID", Native.SLB_GetRgbEffectID(Serial, out e));
-                s.Effect = (RgbEffect)e;
+                byte[] w = Query(CmdGetLight, ZoneWhite);
+                s.Cold = w[10]; s.Warm = w[11];
+                byte[] c = Query(CmdGetLight, ZoneRgb);
+                s.R = c[10]; s.G = c[11]; s.B = c[12];
+                s.Effect = (RgbEffect)Query(CmdGetEffect, 0)[6];
                 return s;
             }
         }
 
         public bool IsOverPower()
         {
-            lock (Sync)
-            {
-                byte o;
-                Check("GetOverPowerState", Native.SLB_GetOverPowerState(Serial, out o));
-                return o != 0;
-            }
+            lock (Sync) return Query(CmdGetOverPower, 1)[2] != 0;
         }
 
         // ---------- запись ----------
@@ -187,7 +243,7 @@ namespace LightBar
         {
             if (cold + warm > MaxWhiteSum)
                 throw new LightBarException(string.Format("Сумма каналов {0} больше лимита {1}", cold + warm, MaxWhiteSum));
-            lock (Sync) Check("SetCtLight", Native.SLB_SetCtLight(Serial, cold, warm));
+            lock (Sync) WriteWhite(cold, warm);
         }
 
         public void SetWhite(int brightness, int kelvin)
@@ -205,9 +261,8 @@ namespace LightBar
         {
             lock (Sync)
             {
-                byte c, w;
-                Check("GetCtLight", Native.SLB_GetCtLight(Serial, out c, out w));
-                Check("SetCtLight", Native.SLB_SetCtLight(Serial, c, w));
+                byte[] w = Query(CmdGetLight, ZoneWhite);
+                WriteWhite(w[10], w[11]);
                 SendRgb(effect, r, g, b);
             }
         }
@@ -216,12 +271,12 @@ namespace LightBar
         {
             switch (effect)
             {
-                case RgbEffect.Static: Check("SetRgbEffectStatic", Native.SLB_SetRgbEffectStatic(Serial, r, g, b)); break;
-                case RgbEffect.Breath: Check("SetRgbEffectBreath", Native.SLB_SetRgbEffectBreath(Serial, r, g, b)); break;
-                case RgbEffect.Strobe: Check("SetRgbEffectStrobe", Native.SLB_SetRgbEffectStrobe(Serial, r, g, b)); break;
-                case RgbEffect.Cycle: Check("SetRgbEffectCycle", Native.SLB_SetRgbEffectCycle(Serial)); break;
-                case RgbEffect.Rainbow: Check("SetRgbEffectRainbow", Native.SLB_SetRgbEffectRainbow(Serial)); break;
-                default: Check("SetRgbEffectStatic", Native.SLB_SetRgbEffectStatic(Serial, 0, 0, 0)); break; // Off: как «Dark» в DWC
+                case RgbEffect.Static:
+                case RgbEffect.Breath:
+                case RgbEffect.Strobe: Send(ZoneRgb, (byte)effect, r, g, b); break;
+                case RgbEffect.Cycle:
+                case RgbEffect.Rainbow: Send(ZoneRgb, (byte)effect, 0, 0, 0); break;
+                default: Send(ZoneRgb, (byte)RgbEffect.Static, 0, 0, 0); break;   // Off: как «Dark» в DWC
             }
         }
 
@@ -231,7 +286,7 @@ namespace LightBar
             lock (Sync)
             {
                 if (s.Cold + s.Warm > MaxWhiteSum) throw new LightBarException("Сумма белых каналов больше лимита");
-                Check("SetCtLight", Native.SLB_SetCtLight(Serial, s.Cold, s.Warm));
+                WriteWhite(s.Cold, s.Warm);
                 SendRgb(s.Effect, s.R, s.G, s.B);
             }
         }
@@ -240,7 +295,7 @@ namespace LightBar
         {
             lock (Sync)
             {
-                Check("SetCtLight", Native.SLB_SetCtLight(Serial, 0, 0));
+                WriteWhite(0, 0);
                 SendRgb(RgbEffect.Off, 0, 0, 0);
             }
         }
@@ -290,7 +345,7 @@ namespace LightBar
                 // анимированный эффект на старте «замораживаем» в статичный цвет, иначе он мешает переходу
                 if (!sameEffect && from.Effect != RgbEffect.Static && from.Effect != RgbEffect.Off)
                 {
-                    Check("SetCtLight", Native.SLB_SetCtLight(Serial, from.Cold, from.Warm));
+                    WriteWhite(from.Cold, from.Warm);
                     SendRgb(RgbEffect.Static, r0, g0, b0);
                 }
 
@@ -301,9 +356,9 @@ namespace LightBar
                     double e = t * t * (3 - 2 * t);   // smoothstep: мягкий старт и финиш
                     byte c = Mix(from.Cold, target.Cold, e), w = Mix(from.Warm, target.Warm, e);
                     if (c + w > MaxWhiteSum) w = (byte)(MaxWhiteSum - c);
-                    Check("SetCtLight", Native.SLB_SetCtLight(Serial, c, w));
+                    WriteWhite(c, w);
                     if (rgbAnimates)
-                        Check("SetRgbEffectStatic", Native.SLB_SetRgbEffectStatic(Serial, Mix(r0, r1, e), Mix(g0, g1, e), Mix(b0, b1, e)));
+                        Send(ZoneRgb, (byte)RgbEffect.Static, Mix(r0, r1, e), Mix(g0, g1, e), Mix(b0, b1, e));
                     if (t >= 1.0) break;
                     System.Threading.Thread.Sleep(StepMs);
                 }

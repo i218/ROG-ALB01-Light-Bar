@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-  Командная строка для ROG Aura Monitor Light Bar. Работает без DisplayWidget Center:
-  нужны только ScreenLightBarHid.dll и src\LightBarCore.cs рядом со скриптом.
+  Командная строка для ROG Aura Monitor Light Bar. Работает без DisplayWidget Center и без DLL ASUS:
+  нужны только src\LightBarCore.cs и src\LightBarHid.cs рядом со скриптом.
   Пресеты берутся из settings.json приложения LightBar.exe.
 
 .EXAMPLE
@@ -34,18 +34,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-# DLL 32-битная: из 64-битного PowerShell перезапускаемся в 32-битном
-if ([Environment]::Is64BitProcess) {
-    $fwd = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
-    foreach ($kv in $PSBoundParameters.GetEnumerator()) { $fwd += "-$($kv.Key)"; $fwd += "$($kv.Value)" }
-    & (Join-Path $env:windir 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe') @fwd
-    exit $LASTEXITCODE
-}
-
 if (-not ('LightBar.LightBarDevice' -as [type])) {
-    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class LightBarLoader { [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibrary(string p); }'
-    if ([LightBarLoader]::LoadLibrary((Join-Path $PSScriptRoot 'ScreenLightBarHid.dll')) -eq [IntPtr]::Zero) { throw 'Не удалось загрузить ScreenLightBarHid.dll' }
-    Add-Type -Path (Join-Path $PSScriptRoot 'src\LightBarCore.cs')
+    Add-Type -Path (Join-Path $PSScriptRoot 'src\LightBarHid.cs'), (Join-Path $PSScriptRoot 'src\LightBarCore.cs')
 }
 
 $dev = [LightBar.LightBarDevice]::Find($Serial)
