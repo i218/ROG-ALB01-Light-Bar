@@ -59,3 +59,9 @@ RGB:    Static 0,0,0
 Значения вне диапазона отклоняет сам PowerShell (`ValidateRange`).
 
 Скрипт сохранён в UTF-8 **с BOM**. Без BOM Windows PowerShell 5.1 неправильно читает кириллицу. Если правите файл, сохраняйте его с BOM.
+
+<!-- nav -->
+---
+
+← [HTTP API](api.md) · [Оглавление](README.md) · [Лампа и протокол](device.md) →
+<!-- /nav -->

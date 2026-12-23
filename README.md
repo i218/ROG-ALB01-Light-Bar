@@ -31,6 +31,8 @@ Invoke-RestMethod http://127.0.0.1:47370/api/toggle -Method Post -Headers $h
 
 ## Документация
 
+Начните с [оглавления](docs/README.md). Документация лежит в `docs/` и готова к публикации в вики репозитория: `.\tools\wiki.ps1 publish` (см. [устройство кода](docs/architecture.md#документация-и-вики)).
+
 | | |
 |---|---|
 | [Руководство пользователя](docs/user-guide.md) | окно, трей, пресеты, автоматика, настройки, `settings.json`, неполадки |

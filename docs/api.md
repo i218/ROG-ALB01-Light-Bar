@@ -297,3 +297,9 @@ H = {"Authorization": "Bearer " + os.environ["LIGHTBAR_KEY"]}
 print(requests.get(API + "/status", headers=H).json())
 requests.post(API + "/state", headers=H, json={"brightness": 30, "kelvin": 4000, "effect": "static", "color": "#ff4400"})
 ```
+
+<!-- nav -->
+---
+
+← [Руководство пользователя](user-guide.md) · [Оглавление](README.md) · [Командная строка](cli.md) →
+<!-- /nav -->
