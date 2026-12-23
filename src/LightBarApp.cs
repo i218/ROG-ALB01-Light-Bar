@@ -1,0 +1,826 @@
+// LightBar Control: окно + иконка в трее + автоматизация для ROG Aura Monitor Light Bar.
+// C# 5, WinForms, x86. Настройки хранятся в settings.json рядом с exe.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Threading;
+using System.Windows.Forms;
+using System.Web.Script.Serialization;
+using Microsoft.Win32;
+
+namespace LightBar
+{
+    // ===================================================================== настройки
+    public class PresetData
+    {
+        public string Name;
+        public int Brightness;
+        public int Kelvin;
+        public string Effect;   // имя RgbEffect
+        public int R, G, B;
+
+        public PresetData() { }
+        public PresetData(string name, int br, int k, RgbEffect fx, int r, int g, int b)
+        {
+            Name = name; Brightness = br; Kelvin = k; Effect = fx.ToString(); R = r; G = g; B = b;
+        }
+
+        public RgbEffect GetEffect()
+        {
+            RgbEffect fx;
+            return Enum.TryParse(Effect, true, out fx) ? fx : RgbEffect.Off;
+        }
+
+        public LightState ToState()
+        {
+            LightState s = new LightState();
+            LightBarDevice.WhiteToChannels(Brightness, Kelvin, out s.Cold, out s.Warm);
+            s.Effect = GetEffect();
+            s.R = (byte)R; s.G = (byte)G; s.B = (byte)B;
+            return s;
+        }
+    }
+
+    public class AppSettings
+    {
+        public bool TrayEnabled = true;
+        public bool StartWithWindows = false;
+        public bool OffOnLock = true;
+        public bool OffOnSleep = true;
+        public string Serial = "";
+        public List<PresetData> Presets = new List<PresetData>();
+
+        static string FilePath
+        {
+            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.json"); }
+        }
+
+        public static AppSettings Load()
+        {
+            AppSettings s = null;
+            try
+            {
+                if (File.Exists(FilePath))
+                    s = new JavaScriptSerializer().Deserialize<AppSettings>(File.ReadAllText(FilePath));
+            }
+            catch { s = null; }
+            if (s == null) s = new AppSettings();
+            if (s.Presets == null || s.Presets.Count == 0) s.Presets = DefaultPresets();
+            if (!File.Exists(FilePath)) s.Save();
+            return s;
+        }
+
+        public void Save()
+        {
+            try { File.WriteAllText(FilePath, PrettyJson(new JavaScriptSerializer().Serialize(this))); }
+            catch (Exception ex) { MessageBox.Show("Не удалось сохранить настройки: " + ex.Message, "LightBar"); }
+        }
+
+        // Пресеты по умолчанию — значения из DisplayWidget Center.
+        public static List<PresetData> DefaultPresets()
+        {
+            return new List<PresetData> {
+                new PresetData("Чтение", 100, 5050, RgbEffect.Off, 0, 0, 0),
+                new PresetData("Игра",    20, 5000, RgbEffect.Static, 255, 0, 0),
+                new PresetData("Ночь",    10, 2700, RgbEffect.Off, 0, 0, 0),
+                new PresetData("Кино",    30, 4000, RgbEffect.Off, 0, 0, 0),
+                new PresetData("Музыка",  30, 4000, RgbEffect.Breath, 255, 0, 255),
+            };
+        }
+
+        static string PrettyJson(string json)
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            int indent = 0; bool inStr = false;
+            for (int i = 0; i < json.Length; i++)
+            {
+                char ch = json[i];
+                if (ch == '"' && (i == 0 || json[i - 1] != '\\')) inStr = !inStr;
+                if (inStr) { sb.Append(ch); continue; }
+                switch (ch)
+                {
+                    case '{': case '[': sb.Append(ch).Append("\r\n").Append(new string(' ', ++indent * 2)); break;
+                    case '}': case ']': sb.Append("\r\n").Append(new string(' ', --indent * 2)).Append(ch); break;
+                    case ',': sb.Append(ch).Append("\r\n").Append(new string(' ', indent * 2)); break;
+                    case ':': sb.Append(": "); break;
+                    default: sb.Append(ch); break;
+                }
+            }
+            return sb.ToString();
+        }
+    }
+
+    // ===================================================================== автозапуск
+    static class Autostart
+    {
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string ValueName = "LightBarControl";
+
+        static string Command { get { return "\"" + Application.ExecutablePath + "\" /tray"; } }
+
+        public static void Apply(bool enabled)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (enabled) { if (!string.Equals(k.GetValue(ValueName) as string, Command)) k.SetValue(ValueName, Command); }
+                    else if (k.GetValue(ValueName) != null) k.DeleteValue(ValueName, false);
+                }
+            }
+            catch (Exception ex) { MessageBox.Show("Не удалось изменить автозапуск: " + ex.Message, "LightBar"); }
+        }
+    }
+
+    // ===================================================================== лампа + автоматизация
+    public class LampController
+    {
+        readonly AppSettings settings;
+        LightBarDevice dev;
+
+        public event EventHandler Changed;   // статус, подключение или состояние лампы
+        public string Status = "";
+
+        // автоматическое выключение
+        bool locked, suspended, autoOff;
+        LightState autoSaved;
+        // ручное выключение
+        LightState manualSaved;
+
+        readonly System.Windows.Forms.Timer reconnectTimer = new System.Windows.Forms.Timer();
+        int restoreAttempts;
+
+        public LampController(AppSettings s)
+        {
+            settings = s;
+            reconnectTimer.Interval = 2000;
+            reconnectTimer.Tick += delegate { OnReconnectTick(); };
+        }
+
+        public bool Connected { get { return dev != null; } }
+        public LightBarDevice Device { get { return dev; } }
+        public bool IsAutoOff { get { return autoOff; } }
+
+        void Raise() { if (Changed != null) Changed(this, EventArgs.Empty); }
+
+        public bool Connect()
+        {
+            try
+            {
+                dev = LightBarDevice.Find(settings.Serial);
+                if (dev == null && !string.IsNullOrEmpty(settings.Serial)) dev = LightBarDevice.Find(null);
+            }
+            catch (Exception ex) { dev = null; Status = "Ошибка поиска лампы: " + ex.Message; }
+            if (dev != null)
+            {
+                Status = string.Format("{0} ({1}), SN {2}, прошивка {3}", dev.Info.ProductName, dev.Info.ModelName, dev.Serial, dev.Info.FirmwareVersion);
+                if (settings.Serial != dev.Serial) { settings.Serial = dev.Serial; settings.Save(); }
+            }
+            else if (Status == "" || !Status.StartsWith("Ошибка")) Status = "Лампа не найдена, ищу…";
+            if (dev == null) reconnectTimer.Start();
+            Raise();
+            return dev != null;
+        }
+
+        /// <summary>Выполнить действие с лампой; при ошибке — переподключиться и повторить один раз.</summary>
+        public bool Run(Action<LightBarDevice> action)
+        {
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (dev == null && !Connect()) return false;
+                try { action(dev); return true; }
+                catch (Exception ex)
+                {
+                    Status = "Ошибка: " + ex.Message;
+                    dev = null;
+                }
+            }
+            reconnectTimer.Start();
+            Raise();
+            return false;
+        }
+
+        public LightState ReadState()
+        {
+            LightState s = null;
+            Run(delegate(LightBarDevice d) { s = d.GetState(); });
+            return s;
+        }
+
+        void OnReconnectTick()
+        {
+            if (dev == null && !Connect()) return;
+            // подключились: если ждём восстановления после сна — пробуем
+            if (pendingRestore != null) TryRestore();
+            if (dev != null && pendingRestore == null) reconnectTimer.Stop();
+        }
+
+        // ---------- ручное вкл/выкл ----------
+        public bool IsLampDark()
+        {
+            LightState s = ReadState();
+            return s != null && s.IsDark;
+        }
+
+        public void TogglePower()
+        {
+            LightState cur = ReadState();
+            if (cur == null) return;
+            if (cur.IsDark)
+            {
+                LightState target = manualSaved;
+                if (target == null || target.IsDark)
+                {
+                    PresetData p = settings.Presets.Count > 0 ? settings.Presets[0] : new PresetData("", 60, 5000, RgbEffect.Off, 0, 0, 0);
+                    target = p.ToState();
+                }
+                Run(delegate(LightBarDevice d) { d.Apply(target); });
+                manualSaved = null;
+            }
+            else
+            {
+                manualSaved = cur;
+                Run(delegate(LightBarDevice d) { d.TurnOff(); });
+            }
+            Raise();
+        }
+
+        public void ApplyPreset(PresetData p)
+        {
+            LightState s = p.ToState();
+            if (Run(delegate(LightBarDevice d) { d.Apply(s); })) manualSaved = null;
+            Raise();
+        }
+
+        // ---------- автоматизация: блокировка и сон ----------
+        public void OnSessionLock() { locked = true; Evaluate(); }
+        public void OnSessionUnlock() { locked = false; Evaluate(); }
+        public void OnSuspend() { suspended = true; Evaluate(); }
+        public void OnResume() { suspended = false; Evaluate(); }
+        public void OnSettingsChanged() { Evaluate(); }
+
+        bool ShouldBeOff
+        {
+            get { return (locked && settings.OffOnLock) || (suspended && settings.OffOnSleep); }
+        }
+
+        LightState pendingRestore;
+
+        void Evaluate()
+        {
+            if (ShouldBeOff && !autoOff)
+            {
+                LightState cur = ReadState();
+                autoSaved = cur;
+                autoOff = true;
+                pendingRestore = null;
+                Run(delegate(LightBarDevice d) { d.TurnOff(); });
+                Status = "Лампа погашена автоматически (" + (suspended ? "сон" : "блокировка") + ")";
+                Raise();
+            }
+            else if (!ShouldBeOff && autoOff)
+            {
+                autoOff = false;
+                pendingRestore = autoSaved;
+                autoSaved = null;
+                restoreAttempts = 0;
+                TryRestore();
+            }
+        }
+
+        void TryRestore()
+        {
+            if (pendingRestore == null) return;
+            LightState s = pendingRestore;
+            // после сна USB может появиться не сразу — пробуем до ~30 секунд
+            dev = null;
+            if (Run(delegate(LightBarDevice d) { d.Apply(s); }))
+            {
+                pendingRestore = null;
+                Connect();
+            }
+            else if (++restoreAttempts < 15) reconnectTimer.Start();
+            else { pendingRestore = null; Status = "Не удалось восстановить свет после сна/блокировки"; }
+            Raise();
+        }
+    }
+
+    // ===================================================================== иконка
+    static class AppIcon
+    {
+        public static Icon Create(bool on)
+        {
+            using (Bitmap bmp = new Bitmap(32, 32))
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                if (on)
+                {
+                    using (LinearGradientBrush glow = new LinearGradientBrush(new Rectangle(4, 10, 24, 20), Color.FromArgb(220, 255, 214, 140), Color.FromArgb(0, 255, 214, 140), 90f))
+                        g.FillPolygon(glow, new[] { new Point(7, 11), new Point(25, 11), new Point(31, 30), new Point(1, 30) });
+                }
+                using (GraphicsPath p = RoundRect(new Rectangle(2, 3, 28, 8), 4))
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(255, 40, 40, 44)))
+                    g.FillPath(b, p);
+                using (SolidBrush b = new SolidBrush(on ? Color.FromArgb(255, 255, 230, 180) : Color.FromArgb(255, 110, 110, 110)))
+                    g.FillRectangle(b, 5, 9, 22, 2);
+                return Icon.FromHandle(bmp.GetHicon());
+            }
+        }
+
+        static GraphicsPath RoundRect(Rectangle r, int rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            p.AddArc(r.X, r.Y, rad * 2, rad * 2, 180, 90);
+            p.AddArc(r.Right - rad * 2, r.Y, rad * 2, rad * 2, 270, 90);
+            p.AddArc(r.Right - rad * 2, r.Bottom - rad * 2, rad * 2, rad * 2, 0, 90);
+            p.AddArc(r.X, r.Bottom - rad * 2, rad * 2, rad * 2, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    // ===================================================================== главное окно
+    public class MainForm : Form
+    {
+        readonly AppSettings settings;
+        readonly LampController lamp;
+        readonly NotifyIcon tray = new NotifyIcon();
+        readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
+        readonly Icon iconOn = AppIcon.Create(true), iconOff = AppIcon.Create(false);
+
+        TrackBar trkBright, trkKelvin;
+        Label lblBright, lblKelvin, lblStatus;
+        ComboBox cmbEffect, cmbPreset;
+        Button btnColor, btnPower;
+        Panel pnlSwatch;
+        CheckBox chkTray, chkAutostart, chkOffLock, chkOffSleep;
+
+        Color rgbColor = Color.Red;
+        bool updatingUi, exiting;
+        readonly System.Windows.Forms.Timer whiteTimer = new System.Windows.Forms.Timer();
+        readonly bool startHidden;
+
+        static readonly RgbEffect[] EffectOrder = { RgbEffect.Off, RgbEffect.Static, RgbEffect.Breath, RgbEffect.Strobe, RgbEffect.Cycle, RgbEffect.Rainbow };
+        static readonly string[] EffectNames = { "Выкл", "Статичный цвет", "Дыхание", "Стробоскоп", "Цикл цветов", "Радуга" };
+
+        public MainForm(AppSettings s, bool startInTray)
+        {
+            settings = s;
+            lamp = new LampController(s);
+            lamp.Changed += delegate { if (IsHandleCreated) BeginInvoke((MethodInvoker)RefreshFromLamp); };
+            startHidden = startInTray;
+
+            Text = "LightBar — ROG Aura Monitor Light Bar";
+            Icon = iconOn;
+            Font = new Font("Segoe UI", 9f);
+            AutoScaleMode = AutoScaleMode.Font;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            ClientSize = new Size(440, 500);
+            StartPosition = FormStartPosition.CenterScreen;
+
+            BuildUi();
+            BuildTray();
+
+            whiteTimer.Interval = 60;
+            whiteTimer.Tick += delegate { whiteTimer.Stop(); SendWhite(); };
+
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        }
+
+        // ---------------- построение интерфейса ----------------
+        void BuildUi()
+        {
+            int y = 10;
+            GroupBox gWhite = Group("Белый свет", ref y, 112);
+            trkBright = Track(gWhite, 22, 0, 100, 10, 1, 10);
+            lblBright = Value(gWhite, 22);
+            Caption(gWhite, "Яркость", 22);
+            trkKelvin = Track(gWhite, 64, LightBarDevice.MinKelvin, LightBarDevice.MaxKelvin, 500, 50, 500);
+            lblKelvin = Value(gWhite, 64);
+            Caption(gWhite, "Температура", 64);
+            trkBright.ValueChanged += delegate { OnWhiteSlider(); };
+            trkKelvin.ValueChanged += delegate { OnWhiteSlider(); };
+
+            GroupBox gRgb = Group("RGB-подсветка", ref y, 64);
+            Caption(gRgb, "Эффект", 24);
+            cmbEffect = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Left = 100, Top = 24, Width = 170 };
+            cmbEffect.Items.AddRange(EffectNames);
+            cmbEffect.SelectedIndexChanged += delegate { if (!updatingUi) SendRgb(); };
+            gRgb.Controls.Add(cmbEffect);
+            pnlSwatch = new Panel { Left = 282, Top = 25, Width = 22, Height = 22, BorderStyle = BorderStyle.FixedSingle, BackColor = rgbColor };
+            gRgb.Controls.Add(pnlSwatch);
+            btnColor = new Button { Text = "Цвет…", Left = 312, Top = 23, Width = 100 };
+            btnColor.Click += delegate { PickColor(); };
+            gRgb.Controls.Add(btnColor);
+
+            GroupBox gPreset = Group("Пресеты", ref y, 64);
+            cmbPreset = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Left = 12, Top = 24, Width = 150 };
+            gPreset.Controls.Add(cmbPreset);
+            Button btnApply = SmallButton(gPreset, "Применить", 170, 24);
+            btnApply.Click += delegate { ApplySelectedPreset(); };
+            Button btnSave = SmallButton(gPreset, "Сохранить…", 252, 24);
+            btnSave.Click += delegate { SavePreset(); };
+            Button btnDel = SmallButton(gPreset, "Удалить", 334, 24);
+            btnDel.Click += delegate { DeletePreset(); };
+            cmbPreset.DoubleClick += delegate { ApplySelectedPreset(); };
+
+            GroupBox gSet = Group("Настройки", ref y, 118);
+            chkTray = Check(gSet, "Иконка в трее (крестик сворачивает в трей)", 22, settings.TrayEnabled);
+            chkAutostart = Check(gSet, "Запускать вместе с Windows", 44, settings.StartWithWindows);
+            chkOffLock = Check(gSet, "Гасить лампу при блокировке ПК", 66, settings.OffOnLock);
+            chkOffSleep = Check(gSet, "Гасить лампу при сне ПК", 88, settings.OffOnSleep);
+            EventHandler onSet = delegate { OnSettingsUi(); };
+            chkTray.CheckedChanged += onSet; chkAutostart.CheckedChanged += onSet;
+            chkOffLock.CheckedChanged += onSet; chkOffSleep.CheckedChanged += onSet;
+
+            btnPower = new Button { Text = "Выключить лампу", Left = 10, Top = y + 4, Width = 160, Height = 30 };
+            btnPower.Click += delegate { lamp.TogglePower(); };
+            Controls.Add(btnPower);
+            Button btnRefresh = new Button { Text = "Обновить", Left = 180, Top = y + 4, Width = 90, Height = 30 };
+            btnRefresh.Click += delegate { if (!lamp.Connected) lamp.Connect(); else RefreshFromLamp(); };
+            Controls.Add(btnRefresh);
+            lblStatus = new Label { Left = 10, Top = y + 42, Width = 420, Height = 36, ForeColor = SystemColors.GrayText };
+            Controls.Add(lblStatus);
+            ClientSize = new Size(440, y + 82);
+
+            RebuildPresetList();
+        }
+
+        GroupBox Group(string title, ref int y, int h)
+        {
+            GroupBox g = new GroupBox { Text = title, Left = 10, Top = y, Width = 420, Height = h };
+            Controls.Add(g);
+            y += h + 8;
+            return g;
+        }
+        static void Caption(Control parent, string text, int top)
+        {
+            parent.Controls.Add(new Label { Text = text, Left = 12, Top = top + 4, Width = 86 });
+        }
+        static Label Value(Control parent, int top)
+        {
+            Label l = new Label { Left = 352, Top = top + 4, Width = 60, TextAlign = ContentAlignment.TopRight };
+            parent.Controls.Add(l);
+            return l;
+        }
+        static TrackBar Track(Control parent, int top, int min, int max, int tick, int small, int large)
+        {
+            TrackBar t = new TrackBar { Left = 96, Top = top, Width = 256, Minimum = min, Maximum = max, TickFrequency = tick, SmallChange = small, LargeChange = large, AutoSize = false, Height = 34 };
+            parent.Controls.Add(t);
+            return t;
+        }
+        static Button SmallButton(Control parent, string text, int left, int top)
+        {
+            Button b = new Button { Text = text, Left = left, Top = top - 1, Width = 78 };
+            parent.Controls.Add(b);
+            return b;
+        }
+        static CheckBox Check(Control parent, string text, int top, bool value)
+        {
+            CheckBox c = new CheckBox { Text = text, Left = 12, Top = top, Width = 396, Checked = value };
+            parent.Controls.Add(c);
+            return c;
+        }
+
+        void BuildTray()
+        {
+            tray.Text = "LightBar";
+            tray.Icon = iconOn;
+            tray.ContextMenuStrip = trayMenu;
+            tray.DoubleClick += delegate { ShowMain(); };
+            tray.MouseClick += delegate(object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ShowMain(); };
+            trayMenu.Opening += delegate { RebuildTrayMenu(); };
+            tray.Visible = settings.TrayEnabled;
+            RebuildTrayMenu();
+        }
+
+        void RebuildTrayMenu()
+        {
+            trayMenu.Items.Clear();
+            ToolStripMenuItem open = new ToolStripMenuItem("Открыть", null, delegate { ShowMain(); });
+            open.Font = new Font(open.Font, FontStyle.Bold);
+            trayMenu.Items.Add(open);
+            trayMenu.Items.Add(new ToolStripSeparator());
+            bool dark = lamp.Connected && lamp.IsLampDark();
+            trayMenu.Items.Add(new ToolStripMenuItem(dark ? "Включить лампу" : "Выключить лампу", null, delegate { lamp.TogglePower(); }) { Enabled = lamp.Connected });
+            ToolStripMenuItem presets = new ToolStripMenuItem("Пресеты") { Enabled = lamp.Connected };
+            foreach (PresetData p in settings.Presets)
+            {
+                PresetData pp = p;
+                presets.DropDownItems.Add(new ToolStripMenuItem(p.Name, null, delegate { lamp.ApplyPreset(pp); }));
+            }
+            trayMenu.Items.Add(presets);
+            trayMenu.Items.Add(new ToolStripSeparator());
+            trayMenu.Items.Add(new ToolStripMenuItem("Гасить при блокировке", null, delegate { chkOffLock.Checked = !chkOffLock.Checked; }) { Checked = settings.OffOnLock });
+            trayMenu.Items.Add(new ToolStripMenuItem("Гасить при сне", null, delegate { chkOffSleep.Checked = !chkOffSleep.Checked; }) { Checked = settings.OffOnSleep });
+            trayMenu.Items.Add(new ToolStripSeparator());
+            trayMenu.Items.Add(new ToolStripMenuItem("Выход", null, delegate { ExitApp(); }));
+        }
+
+        // ---------------- жизненный цикл ----------------
+        protected override void SetVisibleCore(bool value)
+        {
+            // при старте с /tray и включённым треем окно не показываем
+            if (startHidden && !IsHandleCreated && settings.TrayEnabled)
+            {
+                CreateHandle();
+                value = false;
+            }
+            base.SetVisibleCore(value);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            BeginInvoke((MethodInvoker)delegate
+            {
+                if (settings.StartWithWindows) Autostart.Apply(true);   // обновить путь, если exe переместили
+                lamp.Connect();
+                if (startHidden && !settings.TrayEnabled) WindowState = FormWindowState.Minimized;
+            });
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            if (lamp.Connected) RefreshFromLamp();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!exiting && settings.TrayEnabled && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            tray.Visible = false;
+            tray.Dispose();
+            base.OnFormClosed(e);
+        }
+
+        public void ShowMain()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+            BringToFront();
+        }
+
+        void ExitApp()
+        {
+            exiting = true;
+            Close();
+        }
+
+        // ---------------- системные события ----------------
+        void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e.Reason == SessionSwitchReason.SessionLock) BeginInvoke((MethodInvoker)lamp.OnSessionLock);
+            else if (e.Reason == SessionSwitchReason.SessionUnlock) BeginInvoke((MethodInvoker)lamp.OnSessionUnlock);
+        }
+
+        void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            // Suspend выполняем синхронно: после возврата из обработчика система может уснуть
+            if (e.Mode == PowerModes.Suspend) Invoke((MethodInvoker)lamp.OnSuspend);
+            else if (e.Mode == PowerModes.Resume) BeginInvoke((MethodInvoker)lamp.OnResume);
+        }
+
+        // ---------------- синхронизация с лампой ----------------
+        void RefreshFromLamp()
+        {
+            lblStatus.Text = lamp.Status;
+            bool ok = lamp.Connected;
+            foreach (Control c in new Control[] { trkBright, trkKelvin, cmbEffect, btnColor, btnPower, cmbPreset })
+                c.Enabled = ok;
+            if (!ok) { tray.Icon = iconOff; tray.Text = "LightBar — лампа не найдена"; return; }
+
+            LightState s = lamp.ReadState();
+            if (s == null) { lblStatus.Text = lamp.Status; return; }
+
+            updatingUi = true;
+            try
+            {
+                int br, k;
+                LightBarDevice.ChannelsToWhite(s.Cold, s.Warm, out br, out k);
+                trkBright.Value = br;
+                if (br > 0) trkKelvin.Value = Math.Max(trkKelvin.Minimum, Math.Min(trkKelvin.Maximum, (int)Math.Round(k / 50.0) * 50));
+                int idx = Array.IndexOf(EffectOrder, s.Effect);
+                if (s.Effect == RgbEffect.Static && s.R == 0 && s.G == 0 && s.B == 0) idx = 0;  // «тёмный» статичный = выкл
+                cmbEffect.SelectedIndex = idx < 0 ? 0 : idx;
+                if (s.R + s.G + s.B > 0) rgbColor = Color.FromArgb(s.R, s.G, s.B);
+                pnlSwatch.BackColor = rgbColor;
+                UpdateLabels();
+            }
+            finally { updatingUi = false; }
+
+            bool dark = s.IsDark;
+            btnPower.Text = dark ? "Включить лампу" : "Выключить лампу";
+            tray.Icon = dark ? iconOff : iconOn;
+            string t = dark ? "LightBar — выключена" : string.Format("LightBar — {0} %, {1} K", trkBright.Value, trkKelvin.Value);
+            tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
+        }
+
+        void UpdateLabels()
+        {
+            lblBright.Text = trkBright.Value + " %";
+            lblKelvin.Text = trkKelvin.Value + " K";
+        }
+
+        void OnWhiteSlider()
+        {
+            if (!updatingUi && trkKelvin.Value % 50 != 0)
+            {
+                // при перетаскивании TrackBar не держит шаг — выравниваем на 50 K
+                int snapped = Math.Max(trkKelvin.Minimum, Math.Min(trkKelvin.Maximum, (int)Math.Round(trkKelvin.Value / 50.0) * 50));
+                updatingUi = true; trkKelvin.Value = snapped; updatingUi = false;
+            }
+            UpdateLabels();
+            if (updatingUi) return;
+            // не чаще раза в 60 мс, всегда с последними значениями ползунков
+            if (!whiteTimer.Enabled) whiteTimer.Start();
+        }
+
+        void SendWhite()
+        {
+            int br = trkBright.Value, k = trkKelvin.Value;
+            lamp.Run(delegate(LightBarDevice d) { d.SetWhite(br, k); });
+            RefreshPowerState();
+        }
+
+        void SendRgb()
+        {
+            if (cmbEffect.SelectedIndex < 0) return;
+            RgbEffect fx = EffectOrder[cmbEffect.SelectedIndex];
+            Color c = rgbColor;
+            lamp.Run(delegate(LightBarDevice d) { d.SetRgb(fx, c.R, c.G, c.B); });
+            RefreshPowerState();
+        }
+
+        void RefreshPowerState()
+        {
+            lblStatus.Text = lamp.Status;
+            bool dark = lamp.IsLampDark();
+            btnPower.Text = dark ? "Включить лампу" : "Выключить лампу";
+            tray.Icon = dark ? iconOff : iconOn;
+        }
+
+        void PickColor()
+        {
+            using (ColorDialog dlg = new ColorDialog { Color = rgbColor, FullOpen = true, AnyColor = true })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                rgbColor = dlg.Color;
+                pnlSwatch.BackColor = rgbColor;
+                if (cmbEffect.SelectedIndex <= 0 || EffectOrder[cmbEffect.SelectedIndex] == RgbEffect.Cycle || EffectOrder[cmbEffect.SelectedIndex] == RgbEffect.Rainbow)
+                {
+                    updatingUi = true; cmbEffect.SelectedIndex = 1; updatingUi = false;   // выбор цвета включает статичный эффект
+                }
+                SendRgb();
+            }
+        }
+
+        // ---------------- пресеты ----------------
+        void RebuildPresetList()
+        {
+            string sel = cmbPreset.SelectedItem as string;
+            cmbPreset.Items.Clear();
+            foreach (PresetData p in settings.Presets) cmbPreset.Items.Add(p.Name);
+            int i = sel == null ? -1 : cmbPreset.Items.IndexOf(sel);
+            cmbPreset.SelectedIndex = i >= 0 ? i : (cmbPreset.Items.Count > 0 ? 0 : -1);
+        }
+
+        PresetData SelectedPreset
+        {
+            get { return cmbPreset.SelectedIndex >= 0 ? settings.Presets[cmbPreset.SelectedIndex] : null; }
+        }
+
+        void ApplySelectedPreset()
+        {
+            PresetData p = SelectedPreset;
+            if (p != null) lamp.ApplyPreset(p);
+        }
+
+        void SavePreset()
+        {
+            string name = Prompt("Название пресета:", SelectedPreset != null ? SelectedPreset.Name : "Мой пресет");
+            if (string.IsNullOrEmpty(name)) return;
+            RgbEffect fx = EffectOrder[Math.Max(0, cmbEffect.SelectedIndex)];
+            PresetData np = new PresetData(name, trkBright.Value, trkKelvin.Value, fx, rgbColor.R, rgbColor.G, rgbColor.B);
+            int existing = settings.Presets.FindIndex(delegate(PresetData p) { return string.Equals(p.Name, name, StringComparison.CurrentCultureIgnoreCase); });
+            if (existing >= 0) settings.Presets[existing] = np; else settings.Presets.Add(np);
+            settings.Save();
+            RebuildPresetList();
+            cmbPreset.SelectedItem = name;
+        }
+
+        void DeletePreset()
+        {
+            PresetData p = SelectedPreset;
+            if (p == null) return;
+            if (MessageBox.Show(this, "Удалить пресет «" + p.Name + "»?", "LightBar", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            settings.Presets.Remove(p);
+            settings.Save();
+            RebuildPresetList();
+        }
+
+        string Prompt(string text, string value)
+        {
+            using (Form f = new Form { Text = "LightBar", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(300, 96), MinimizeBox = false, MaximizeBox = false, Font = Font })
+            {
+                Label l = new Label { Text = text, Left = 10, Top = 10, Width = 280 };
+                TextBox tb = new TextBox { Text = value, Left = 10, Top = 32, Width = 280 };
+                Button ok = new Button { Text = "OK", Left = 130, Top = 62, Width = 75, DialogResult = DialogResult.OK };
+                Button cancel = new Button { Text = "Отмена", Left = 215, Top = 62, Width = 75, DialogResult = DialogResult.Cancel };
+                f.Controls.AddRange(new Control[] { l, tb, ok, cancel });
+                f.AcceptButton = ok; f.CancelButton = cancel;
+                return f.ShowDialog(this) == DialogResult.OK ? tb.Text.Trim() : null;
+            }
+        }
+
+        // ---------------- настройки ----------------
+        void OnSettingsUi()
+        {
+            bool autostartChanged = settings.StartWithWindows != chkAutostart.Checked;
+            settings.TrayEnabled = chkTray.Checked;
+            settings.StartWithWindows = chkAutostart.Checked;
+            settings.OffOnLock = chkOffLock.Checked;
+            settings.OffOnSleep = chkOffSleep.Checked;
+            settings.Save();
+            tray.Visible = settings.TrayEnabled;
+            if (autostartChanged) Autostart.Apply(settings.StartWithWindows);
+            lamp.OnSettingsChanged();
+        }
+    }
+
+    // ===================================================================== точка входа
+    static class Program
+    {
+        const string MutexName = @"Local\LightBarControl.SingleInstance";
+        const string ShowEventName = @"Local\LightBarControl.Show";
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            bool startInTray = false;
+            foreach (string a in args)
+                if (a.Equals("/tray", StringComparison.OrdinalIgnoreCase) || a.Equals("--tray", StringComparison.OrdinalIgnoreCase)) startInTray = true;
+
+            bool created;
+            using (Mutex mutex = new Mutex(true, MutexName, out created))
+            {
+                if (!created)
+                {
+                    // уже запущено — показать существующее окно
+                    try { using (EventWaitHandle ev = EventWaitHandle.OpenExisting(ShowEventName)) ev.Set(); } catch { }
+                    return;
+                }
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+
+                if (IntPtr.Size != 4)
+                {
+                    MessageBox.Show("Нужна 32-битная сборка (x86): DLL лампы 32-битная.", "LightBar");
+                    return;
+                }
+                if (!File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ScreenLightBarHid.dll")))
+                {
+                    MessageBox.Show("Рядом с программой нет ScreenLightBarHid.dll.", "LightBar");
+                    return;
+                }
+
+                AppSettings settings = AppSettings.Load();
+                MainForm form = new MainForm(settings, startInTray);
+
+                using (EventWaitHandle showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName))
+                {
+                    Thread listener = new Thread(delegate()
+                    {
+                        while (showEvent.WaitOne())
+                        {
+                            try { form.BeginInvoke((MethodInvoker)form.ShowMain); } catch { return; }
+                        }
+                    });
+                    listener.IsBackground = true;
+                    listener.Start();
+                    Application.Run(form);
+                }
+            }
+        }
+    }
+}
