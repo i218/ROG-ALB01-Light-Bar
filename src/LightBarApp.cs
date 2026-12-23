@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
@@ -45,6 +47,12 @@ namespace LightBar
 
     public class AppSettings
     {
+        // Версия формата settings.json. Новое поле с умолчанием версии не требует: при загрузке
+        // недостающие поля берут значение из инициализатора и сразу дописываются в файл.
+        // Версию поднимают, когда существующие настройки надо преобразовать, и добавляют шаг в Migrate.
+        public const int CurrentVersion = 1;
+
+        public int SettingsVersion = CurrentVersion;
         public bool TrayEnabled = true;
         public bool StartWithWindows = false;
         public bool OffOnLock = true;
@@ -57,32 +65,153 @@ namespace LightBar
         public string Serial = "";
         public List<PresetData> Presets = new List<PresetData>();
 
-        static string FilePath
+        // не public — в JSON не попадают
+        string filePath = DefaultPath;
+        bool saveDisabled;
+
+        public static string DefaultPath
         {
             get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.json"); }
         }
 
+        /// <summary>Загрузить settings.json рядом с exe; предупреждение (если есть) показать пользователю.</summary>
         public static AppSettings Load()
         {
-            AppSettings s = null;
-            try
-            {
-                if (File.Exists(FilePath))
-                    s = new JavaScriptSerializer().Deserialize<AppSettings>(File.ReadAllText(FilePath));
-            }
-            catch { s = null; }
-            if (s == null) s = new AppSettings();
-            if (s.Presets == null || s.Presets.Count == 0) s.Presets = DefaultPresets();
-            if (s.ApiKeys == null) s.ApiKeys = new List<ApiKeyData>();
-            if (s.ApiPort < 1024 || s.ApiPort > 65535) s.ApiPort = 47370;
-            if (!File.Exists(FilePath)) s.Save();
+            string warning;
+            AppSettings s = Load(DefaultPath, out warning);
+            if (warning != null) MessageBox.Show(warning, "LightBar", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return s;
         }
 
+        /// <summary>
+        /// Загрузка с проверкой версии и полей. Повреждённый файл не перезаписывается: он
+        /// переименовывается в settings.json.broken-*, а программа стартует с умолчаниями.
+        /// Перед миграцией делается копия settings.json.v{N}.bak.
+        /// </summary>
+        public static AppSettings Load(string path, out string warning)
+        {
+            warning = null;
+            AppSettings s = null;
+            Dictionary<string, object> raw = null;
+            bool needSave = !File.Exists(path), blockSave = false;
+
+            if (!needSave)
+            {
+                try
+                {
+                    string text = File.ReadAllText(path, Encoding.UTF8);
+                    JavaScriptSerializer ser = new JavaScriptSerializer();
+                    raw = ser.DeserializeObject(text) as Dictionary<string, object>;
+                    if (raw == null) throw new FormatException("в файле нет JSON-объекта");
+                    s = ser.Deserialize<AppSettings>(text);
+                }
+                catch (Exception ex)
+                {
+                    s = null; raw = null;
+                    string reason = ShortError(ex);
+                    string bad = path + ".broken-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                    try
+                    {
+                        File.Move(path, bad);
+                        needSave = true;
+                        warning = string.Format("Файл настроек не читается: {0}\n\nОн сохранён как {1}, программа запущена с настройками по умолчанию. " +
+                            "Пресеты и ключи API можно перенести из этой копии.", reason, Path.GetFileName(bad));
+                    }
+                    catch (Exception mv)
+                    {
+                        blockSave = true;   // не смогли отложить испорченный файл — не трогаем его вовсе
+                        warning = string.Format("Файл настроек не читается: {0}\n\nОтложить его в сторону не удалось ({1}), поэтому изменения настроек " +
+                            "в этом запуске сохраняться не будут.", reason, mv.Message);
+                    }
+                }
+            }
+
+            if (s == null) s = new AppSettings();
+            s.filePath = path;
+
+            if (raw != null)
+            {
+                int fileVersion = 0;
+                object v;
+                if (raw.TryGetValue("SettingsVersion", out v)) { try { fileVersion = Convert.ToInt32(v); } catch { } }
+
+                if (fileVersion != CurrentVersion)
+                {
+                    string bak = path + ".v" + fileVersion + ".bak";
+                    try { if (!File.Exists(bak)) File.Copy(path, bak); } catch { }
+                    if (fileVersion > CurrentVersion)
+                        warning = string.Format("Файл настроек записан более новой версией LightBar (формат {0}, эта программа знает {1}). " +
+                            "Параметры, которых эта версия не знает, при сохранении пропадут. Копия файла: {2}.",
+                            fileVersion, CurrentVersion, Path.GetFileName(bak));
+                    else
+                        s.Migrate(fileVersion, raw);
+                    needSave = true;
+                }
+
+                // новые настройки, которых ещё нет в файле, дописываем со значениями по умолчанию
+                foreach (FieldInfo f in typeof(AppSettings).GetFields(BindingFlags.Public | BindingFlags.Instance))
+                    if (!raw.ContainsKey(f.Name)) needSave = true;
+            }
+
+            s.Normalize();
+            s.SettingsVersion = CurrentVersion;
+            s.saveDisabled = blockSave;
+            if (needSave) s.Save();
+            return s;
+        }
+
+        // JavaScriptSerializer кладёт в сообщение кусок файла после позиции ошибки — оставляем только суть
+        static string ShortError(Exception ex)
+        {
+            string m = ex.Message ?? "";
+            System.Text.RegularExpressions.Match pos = System.Text.RegularExpressions.Regex.Match(m, @"^(.*?)\s*\((\d+)\):");
+            if (pos.Success) return pos.Groups[1].Value + " (символ " + pos.Groups[2].Value + ")";
+            return m.Length > 200 ? m.Substring(0, 200) + "…" : m;
+        }
+
+        /// <summary>Пошаговое обновление настроек из старого формата. raw — файл как есть.</summary>
+        void Migrate(int fromVersion, Dictionary<string, object> raw)
+        {
+            if (fromVersion < 1)
+            {
+                // 0 → 1: в файле появилось поле SettingsVersion. Остальное совместимо: недостающие
+                // поля (плавность, API) уже получили значения по умолчанию.
+            }
+            // if (fromVersion < 2) { ... }
+        }
+
+        void Normalize()
+        {
+            if (Presets == null || Presets.Count == 0) Presets = DefaultPresets();
+            Presets.RemoveAll(delegate(PresetData p) { return p == null || string.IsNullOrEmpty(p.Name); });
+            if (Presets.Count == 0) Presets = DefaultPresets();
+            if (ApiKeys == null) ApiKeys = new List<ApiKeyData>();
+            ApiKeys.RemoveAll(delegate(ApiKeyData k) { return k == null || string.IsNullOrEmpty(k.Hash); });
+            if (ApiPort < 1024 || ApiPort > 65535) ApiPort = 47370;
+            FadeMs = Math.Max(50, Math.Min(3000, FadeMs));
+            if (Serial == null) Serial = "";
+        }
+
+        /// <summary>Запись через временный файл: при сбое посреди записи старый settings.json остаётся целым.</summary>
         public void Save()
         {
-            try { File.WriteAllText(FilePath, PrettyJson(new JavaScriptSerializer().Serialize(this))); }
-            catch (Exception ex) { MessageBox.Show("Не удалось сохранить настройки: " + ex.Message, "LightBar"); }
+            if (saveDisabled) return;
+            string tmp = filePath + ".tmp";
+            try
+            {
+                File.WriteAllText(tmp, PrettyJson(new JavaScriptSerializer().Serialize(this)), new UTF8Encoding(false));
+                if (!File.Exists(filePath)) File.Move(tmp, filePath);
+                else
+                {
+                    try { File.Replace(tmp, filePath, null); }
+                    catch (IOException) { File.Copy(tmp, filePath, true); File.Delete(tmp); }
+                }
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                MessageBox.Show("Не удалось сохранить настройки: " + ex.Message, "LightBar");
+            }
         }
 
         // Пресеты по умолчанию — значения из DisplayWidget Center.
