@@ -210,7 +210,9 @@ namespace LightBar
             catch (Exception ex)
             {
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-                MessageBox.Show("Не удалось сохранить настройки: " + ex.Message, "LightBar");
+                MessageBox.Show("Не удалось сохранить настройки: " + ex.Message +
+                    (ex is UnauthorizedAccessException ? "\n\nНет прав на запись в папку программы. Если программой пользуются несколько пользователей Windows, " +
+                        "каждому нужна своя копия в своей папке." : ""), "LightBar");
             }
         }
 
@@ -288,11 +290,71 @@ namespace LightBar
         readonly System.Windows.Forms.Timer reconnectTimer = new System.Windows.Forms.Timer();
         int restoreAttempts;
 
+        // Сеанс не на консоли (компьютером пользуется другой пользователь Windows): лампу не трогаем,
+        // при возвращении возвращаем своё состояние. См. SessionInfo.
+        bool inactive;
+        LightState inactiveSaved;
+        readonly System.Windows.Forms.Timer sessionTimer = new System.Windows.Forms.Timer();
+        // блокировку обрабатываем с задержкой: при смене пользователя за ней идёт отключение консоли,
+        // и тогда гасить лампу не надо — она переходит другому пользователю
+        readonly System.Windows.Forms.Timer lockTimer = new System.Windows.Forms.Timer();
+        const string InactiveStatus = "Компьютером пользуется другой пользователь: лампу не трогаю";
+
         public LampController(AppSettings s)
         {
             settings = s;
             reconnectTimer.Interval = 2000;
             reconnectTimer.Tick += delegate { OnReconnectTick(); };
+            sessionTimer.Interval = 1000;
+            sessionTimer.Tick += delegate { CheckSession(); };
+            sessionTimer.Start();
+            lockTimer.Interval = 1500;
+            lockTimer.Tick += delegate { lockTimer.Stop(); CheckSession(); Evaluate(); };
+        }
+
+        /// <summary>Сеанс этой копии не на консоли: лампой управляет копия другого пользователя.</summary>
+        public bool Inactive { get { return inactive; } }
+
+        /// <summary>Проверить, на консоли ли наш сеанс, и обработать переход. Зовётся раз в секунду
+        /// и при событиях смены сеанса.</summary>
+        public void CheckSession()
+        {
+            bool active = SessionInfo.IsActiveConsole;
+            if (!active && !inactive)
+            {
+                // запомнить свой свет, пока лампа ещё наша; если она погашена блокировкой — свет до блокировки
+                LightState mine = autoOff ? autoSaved : (dev != null ? ReadState() : null);
+                inactive = true;
+                inactiveSaved = mine;
+                pendingRestore = null;
+                lockTimer.Stop();
+                reconnectTimer.Stop();
+                DropDevice();
+                Status = InactiveStatus;
+                Raise();
+            }
+            else if (active && inactive)
+            {
+                inactive = false;
+                LightState mine = inactiveSaved;
+                inactiveSaved = null;
+                if (ShouldBeOff)
+                {
+                    // вернулись на экран блокировки: погасить, а после разблокировки вернуть свой свет
+                    if (!autoOff) { autoSaved = mine; autoOff = true; }
+                    LightState cur = ReadState();
+                    if (cur != null && !cur.IsDark) Run(delegate(LightBarDevice d) { d.FadeTo(cur, Dark(), Fade); });
+                    Status = "Лампа погашена автоматически (блокировка)";
+                }
+                else
+                {
+                    autoOff = false;
+                    autoSaved = null;
+                    if (mine != null) { pendingRestore = mine; restoreAttempts = 0; TryRestore(); }
+                    else Connect();
+                }
+                Raise();
+            }
         }
 
         int Fade { get { return settings.FadeEnabled ? Math.Max(0, Math.Min(3000, settings.FadeMs)) : 0; } }
@@ -316,6 +378,7 @@ namespace LightBar
         public bool Connect()
         {
             DropDevice();
+            if (inactive) { Status = InactiveStatus; Raise(); return false; }
             try
             {
                 dev = LightBarDevice.Find(settings.Serial);
@@ -336,6 +399,7 @@ namespace LightBar
         /// <summary>Выполнить действие с лампой; при ошибке — переподключиться и повторить один раз.</summary>
         public bool Run(Action<LightBarDevice> action)
         {
+            if (inactive) { Status = InactiveStatus; return false; }
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 if (dev == null && !Connect()) return false;
@@ -360,6 +424,7 @@ namespace LightBar
 
         void OnReconnectTick()
         {
+            if (inactive) { reconnectTimer.Stop(); return; }
             if (dev == null && !Connect()) return;
             // подключились: если ждём восстановления после сна — пробуем
             if (pendingRestore != null) TryRestore();
@@ -433,8 +498,8 @@ namespace LightBar
         }
 
         // ---------- автоматизация: блокировка и сон ----------
-        public void OnSessionLock() { locked = true; Evaluate(); }
-        public void OnSessionUnlock() { locked = false; Evaluate(); }
+        public void OnSessionLock() { locked = true; lockTimer.Stop(); lockTimer.Start(); }
+        public void OnSessionUnlock() { locked = false; lockTimer.Stop(); CheckSession(); Evaluate(); }
         public void OnSuspend() { suspended = true; Evaluate(); }
         public void OnResume() { suspended = false; Evaluate(); }
         public void OnSettingsChanged() { Evaluate(); }
@@ -448,6 +513,7 @@ namespace LightBar
 
         void Evaluate()
         {
+            if (inactive) return;   // не наш компьютер сейчас; при возвращении CheckSession всё пересчитает
             if (ShouldBeOff && !autoOff)
             {
                 LightState cur = ReadState();
@@ -553,6 +619,11 @@ namespace LightBar
             settings = s;
             lamp = new LampController(s);
             lamp.Changed += delegate { if (IsHandleCreated) BeginInvoke((MethodInvoker)RefreshFromLamp); };
+            // API слушает только копия того, кто за компьютером: порт один на всех пользователей Windows.
+            // Раз в 5 секунд — повторная попытка, если порт ещё держит копия, которая только что ушла в фон.
+            apiTimer.Interval = 5000;
+            apiTimer.Tick += delegate { if (lamp.Inactive != apiInactive || (!lamp.Inactive && settings.ApiEnabled && !api.Running)) UpdateApi(); };
+            apiTimer.Start();
             startHidden = startInTray;
             api = new ApiServer(new ApiHandler(lamp, this).Handle);
 
@@ -794,6 +865,7 @@ namespace LightBar
         {
             if (e.Reason == SessionSwitchReason.SessionLock) BeginInvoke((MethodInvoker)lamp.OnSessionLock);
             else if (e.Reason == SessionSwitchReason.SessionUnlock) BeginInvoke((MethodInvoker)lamp.OnSessionUnlock);
+            else BeginInvoke((MethodInvoker)lamp.CheckSession);   // смена пользователя, удалённый вход
         }
 
         void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
@@ -964,13 +1036,22 @@ namespace LightBar
             UpdateApi();
         }
 
+        readonly System.Windows.Forms.Timer apiTimer = new System.Windows.Forms.Timer();
+        bool apiInactive;
+
         void UpdateApi()
         {
             api.SetKeys(settings.ApiKeys);
+            apiInactive = lamp.Inactive;
             if (!settings.ApiEnabled)
             {
                 api.Stop();
                 lblApi.Text = "API выключен";
+            }
+            else if (lamp.Inactive)
+            {
+                api.Stop();
+                lblApi.Text = "API остановлен: за компьютером другой пользователь, порт отдан его копии";
             }
             else
             {

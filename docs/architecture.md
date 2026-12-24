@@ -7,6 +7,7 @@
 | `src/LightBarCore.cs` | Ядро. `DeviceInfo`, `LightState`, `RgbEffect`, класс `LightBarDevice`: протокол лампы (команды и запросы, см. [device.md](device.md#формат-отчётов)), поиск, чтение и запись, пересчёт белого, `FadeTo`. Не зависит от WinForms: его же подключает `lightbar.ps1`. |
 | `src/LightBarHid.cs` | `HidDevice`: системный доступ к HID через `setupapi.dll`, `hid.dll` и `kernel32.dll` (поиск по VID/PID, открытие, `HidD_SetOutputReport`, чтение входных отчётов с таймаутом). Ничего не знает о лампе. |
 | `src/LightBarApp.cs` | Приложение. `AppSettings` (settings.json), `PresetData`, `Autostart`, `LampController` (подключение, повтор при ошибке, вкл/выкл, автоматика блокировки и сна), `AppIcon`, `MainForm` (окно и трей), `Program` (точка входа, один экземпляр). |
+| `src/SessionInfo.cs` | `SessionInfo.IsActiveConsole`: сеанс процесса сейчас на консоли (для нескольких пользователей Windows, см. [Один экземпляр](#один-экземпляр)). |
 | `src/ApiServer.cs` | HTTP-сервер на `TcpListener(127.0.0.1)`: разбор запроса, проверка `Host` и ключа, JSON-ответ. `ApiKeys`: генерация ключа и SHA-256. |
 | `src/ApiHandler.cs` | Маршруты API и разбор параметров. Вызывает `LampController` в потоке окна. |
 | `src/KeysForm.cs` | Окно ключей, диалог показа нового ключа, общий диалог ввода текста. |
@@ -46,6 +47,8 @@
 ## Один экземпляр
 
 `Mutex` `Local\LightBarControl.SingleInstance`. Если он уже занят, новый процесс сигналит `Local\LightBarControl.Show` и завершается, а первый экземпляр показывает окно.
+
+`Local\` — пространство имён сеанса Windows, поэтому у каждого вошедшего пользователя может быть своя копия. Лампой управляет только копия, чей сеанс на консоли (`SessionInfo.IsActiveConsole`: `WTSGetActiveConsoleSessionId()` равен сеансу процесса). `LampController.CheckSession` проверяет это раз в секунду и при `SessionSwitch`. При уходе с консоли копия запоминает свет, закрывает дескриптор HID и больше ничего не шлёт (`Run` и `Connect` сразу возвращают `false`). При возвращении она возвращает свой свет или, если сеанс заблокирован, гасит лампу. Блокировка обрабатывается через 1,5 секунды (`lockTimer`): при смене пользователя за ней идёт отключение консоли, и тогда лампа не гаснет. API сервер копия в фоне останавливает, чтобы порт заняла активная.
 
 ## Сервер API
 
