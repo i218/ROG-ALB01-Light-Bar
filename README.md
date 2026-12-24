@@ -35,7 +35,7 @@ The documentation is in Russian. Start with the [table of contents](docs/README.
 
 | | |
 |---|---|
-| [User guide](docs/user-guide.md) | window, tray, presets, automation, settings, `settings.json`, troubleshooting |
+| [User guide](docs/user-guide.md) | window, tray, presets, automation, several Windows users, settings, `settings.json`, troubleshooting, removing the lamp from "Safely Remove Hardware" |
 | [HTTP API](docs/api.md) | keys, security, all commands, errors, examples for PowerShell, curl, AutoHotkey, Python |
 | [Command line](docs/cli.md) | `lightbar.ps1` |
 | [Lamp and protocol](docs/device.md) | USB HID protocol, white formula, RGB quirks, measurements |
