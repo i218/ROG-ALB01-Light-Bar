@@ -147,7 +147,8 @@ function Publish-Wiki {
         }
         Get-ChildItem $work -Filter *.md | Remove-Item
         Build-Wiki $work | Out-Null
-        & git -C $work add -A
+        # core.safecrlf=false: предупреждение git о переводах строк (stderr) PowerShell считает ошибкой
+        & git -C $work -c core.safecrlf=false add -A
         if (-not (& git -C $work status --porcelain)) { 'Вики уже совпадает с docs/.'; return }
         $sha = (& git -C $Root rev-parse --short HEAD).Trim()
         # автор — как в основном репозитории (там адрес noreply), а не глобальный git: GitHub отклоняет
