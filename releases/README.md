@@ -30,7 +30,7 @@ powershell -ExecutionPolicy Bypass -File releases\build.ps1
 - `LightBar-<версия>-win.zip`. В архиве:
   - `LightBar.exe`;
   - `lightbar.ps1` вместе с нужными ему `src\LightBarCore.cs` и `src\LightBarHid.cs`;
-  - `README.md` и `docs\`;
+  - `README.md`, `LICENSE` и `docs\`;
   - `RELEASE-NOTES.md`, если есть `releases\notes\v<версия>.md`;
   - `release.json` с версией, тегом, коммитом и признаком незакоммиченных изменений.
 - `LightBar-<версия>-win.zip.sha256` — контрольная сумма.

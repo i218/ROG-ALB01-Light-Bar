@@ -5,7 +5,7 @@
 .DESCRIPTION
     Сначала tools\test.ps1. Затем исходник HEAD выгружается через `git archive` во временную папку и
     собирается там, поэтому в архив попадает только закоммиченное. В архиве: LightBar.exe,
-    lightbar.ps1 с нужными ему src\LightBarCore.cs и src\LightBarHid.cs, README.md, docs\,
+    lightbar.ps1 с нужными ему src\LightBarCore.cs и src\LightBarHid.cs, README.md, LICENSE, docs\,
     RELEASE-NOTES.md (если есть releases\notes\v<версия>.md) и release.json с происхождением сборки.
     Готовые файлы не перезаписываются.
 .EXAMPLE
@@ -61,7 +61,7 @@ Invoke-ReleaseGit @('archive', '--format=zip', '-o', $releaseSourceZip, 'HEAD') 
 [IO.Compression.ZipFile]::ExtractToDirectory($releaseSourceZip, $releaseSource)
 & (Join-Path $releaseSource 'build.ps1') -Out (Join-Path $releasePackage 'LightBar.exe') | Write-Host
 
-foreach ($releaseCopy in @('lightbar.ps1', 'src\LightBarCore.cs', 'src\LightBarHid.cs', 'README.md', 'docs')) {
+foreach ($releaseCopy in @('lightbar.ps1', 'src\LightBarCore.cs', 'src\LightBarHid.cs', 'README.md', 'LICENSE', 'docs')) {
     $releaseTarget = Join-Path $releasePackage $releaseCopy
     New-Item -ItemType Directory -Path (Split-Path $releaseTarget) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $releaseSource $releaseCopy) -Destination $releaseTarget -Recurse
@@ -86,7 +86,7 @@ try {
 $releaseArchive = [IO.Compression.ZipFile]::OpenRead($releaseStagedZip)
 try {
     $releaseEntries = @($releaseArchive.Entries | ForEach-Object FullName)
-    foreach ($releaseRequired in @('LightBar.exe', 'lightbar.ps1', 'src/LightBarCore.cs', 'src/LightBarHid.cs', 'README.md',
+    foreach ($releaseRequired in @('LightBar.exe', 'lightbar.ps1', 'src/LightBarCore.cs', 'src/LightBarHid.cs', 'README.md', 'LICENSE',
             'docs/README.md', 'release.json')) {
         if ($releaseEntries -cnotcontains "$releaseName/$releaseRequired") { throw "В архиве нет: $releaseRequired" }
     }

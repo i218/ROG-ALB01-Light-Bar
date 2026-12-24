@@ -45,3 +45,7 @@ The documentation is in Russian. Start with the [table of contents](docs/README.
 ## Checks and releases
 
 `.\tools\test.ps1` runs the offline checks. They need no lamp and cover the build, scripts, the white formula, settings migration, API keys and docs. GitHub Actions runs the same checks on every push. Pushing a `vX.Y.Z` tag that matches `VERSION` builds `LightBar-X.Y.Z-win.zip` and publishes it in Releases.
+
+## License
+
+[BSD 3-Clause](LICENSE). ASUS, ROG and Aura are trademarks of ASUSTeK Computer Inc.; this project is not affiliated with or endorsed by ASUS.
