@@ -150,6 +150,13 @@ function Publish-Wiki {
         & git -C $work add -A
         if (-not (& git -C $work status --porcelain)) { 'Вики уже совпадает с docs/.'; return }
         $sha = (& git -C $Root rev-parse --short HEAD).Trim()
+        # автор — как в основном репозитории (там адрес noreply), а не глобальный git: GitHub отклоняет
+        # push с личной почтой, если в настройках включена её защита
+        $name = (& git -C $Root config user.name) 2>$null
+        $email = (& git -C $Root config user.email) 2>$null
+        if (-not $email) { throw 'В репозитории не задан git user.email: задайте адрес noreply, например git config user.email <id>+<login>@users.noreply.github.com' }
+        & git -C $work config user.name "$name"
+        & git -C $work config user.email "$email"
         & git -C $work commit --quiet -m "Синхронизация с docs/ ($sha)"
         & git -C $work push --quiet origin HEAD
         if ($LASTEXITCODE -ne 0) { throw 'git push в вики не удался.' }
