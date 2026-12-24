@@ -172,6 +172,7 @@ namespace LightBar
             string method = rl[0].ToUpperInvariant();
             string path = rl[1];
             int q = path.IndexOf('?');
+            string query = q >= 0 ? path.Substring(q + 1) : "";
             if (q >= 0) path = path.Substring(0, q);
             path = path.TrimEnd('/');
             if (path == "") path = "/";
@@ -238,6 +239,20 @@ namespace LightBar
                     foreach (KeyValuePair<string, object> kv in d) json[kv.Key] = kv.Value;
                 }
                 catch (Exception ex) { return ApiResult.Error(400, "invalid JSON: " + ex.Message); }
+            }
+            // параметры из адреса (?lamp=…) — для GET, где тела нет; поле из JSON важнее
+            foreach (string pair in query.Split('&'))
+            {
+                if (pair == "") continue;
+                int eq = pair.IndexOf('=');
+                string k, v;
+                try
+                {
+                    k = Uri.UnescapeDataString((eq < 0 ? pair : pair.Substring(0, eq)).Replace('+', ' '));
+                    v = eq < 0 ? "" : Uri.UnescapeDataString(pair.Substring(eq + 1).Replace('+', ' '));
+                }
+                catch (Exception) { return ApiResult.Error(400, "bad query string"); }
+                if (k != "" && !json.ContainsKey(k)) json[k] = v;
             }
 
             try { return handler(method, path, json) ?? ApiResult.Error(500, "no result"); }

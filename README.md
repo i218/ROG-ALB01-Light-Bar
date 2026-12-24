@@ -6,6 +6,7 @@ Control the **ROG Aura Monitor Light Bar** (ALB01, USB `0B05:1AC8`) without Disp
 - a tray icon (optional);
 - smooth fade on power on, power off and preset changes;
 - the lamp turns off when the PC is locked or goes to sleep, and turns back on afterwards (can be disabled in settings);
+- several lamps at once: all together, or one chosen in the window, tray, API or command line;
 - starts with Windows;
 - command line: `lightbar.ps1`;
 - a local HTTP API protected by access keys.
@@ -35,8 +36,8 @@ The documentation is in Russian. Start with the [table of contents](docs/README.
 
 | | |
 |---|---|
-| [User guide](docs/user-guide.md) | window, tray, presets, automation, several Windows users, settings, `settings.json`, troubleshooting, removing the lamp from "Safely Remove Hardware" |
-| [HTTP API](docs/api.md) | keys, security, all commands, errors, examples for PowerShell, curl, AutoHotkey, Python |
+| [User guide](docs/user-guide.md) | window, tray, presets, several lamps, automation, several Windows users, settings, `settings.json`, troubleshooting, removing the lamp from "Safely Remove Hardware" |
+| [HTTP API](docs/api.md) | keys, security, all commands, several lamps, errors, examples for PowerShell, curl, AutoHotkey, Python |
 | [Command line](docs/cli.md) | `lightbar.ps1` |
 | [Lamp and protocol](docs/device.md) | USB HID protocol, white formula, RGB quirks, measurements |
 | [Code structure and build](docs/architecture.md) | files, layers, threads, build, C# 5 limitations |

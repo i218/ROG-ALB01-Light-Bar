@@ -50,7 +50,7 @@ namespace LightBar
         // Версия формата settings.json. Новое поле с умолчанием версии не требует: при загрузке
         // недостающие поля берут значение из инициализатора и сразу дописываются в файл.
         // Версию поднимают, когда существующие настройки надо преобразовать, и добавляют шаг в Migrate.
-        public const int CurrentVersion = 1;
+        public const int CurrentVersion = 2;
 
         public int SettingsVersion = CurrentVersion;
         public bool TrayEnabled = true;
@@ -62,7 +62,8 @@ namespace LightBar
         public bool ApiEnabled = false;   // локальный HTTP API на 127.0.0.1
         public int ApiPort = 47370;
         public List<ApiKeyData> ApiKeys = new List<ApiKeyData>();
-        public string Serial = "";
+        // какими лампами управлять: "" — всеми подключёнными сразу, иначе серийный номер одной лампы
+        public string Lamp = "";
         public List<PresetData> Presets = new List<PresetData>();
 
         // не public — в JSON не попадают
@@ -177,7 +178,13 @@ namespace LightBar
                 // 0 → 1: в файле появилось поле SettingsVersion. Остальное совместимо: недостающие
                 // поля (плавность, API) уже получили значения по умолчанию.
             }
-            // if (fromVersion < 2) { ... }
+            if (fromVersion < 2)
+            {
+                // 1 → 2: вместо Serial (последняя найденная лампа, заполнялся сам) — Lamp, выбор
+                // пользователя. Ламп может быть несколько; по умолчанию команды идут всем.
+                Lamp = "";
+            }
+            // if (fromVersion < 3) { ... }
         }
 
         void Normalize()
@@ -189,7 +196,7 @@ namespace LightBar
             ApiKeys.RemoveAll(delegate(ApiKeyData k) { return k == null || string.IsNullOrEmpty(k.Hash); });
             if (ApiPort < 1024 || ApiPort > 65535) ApiPort = 47370;
             FadeMs = Math.Max(50, Math.Min(3000, FadeMs));
-            if (Serial == null) Serial = "";
+            Lamp = (Lamp ?? "").Trim();
         }
 
         /// <summary>Запись через временный файл: при сбое посреди записи старый settings.json остаётся целым.</summary>
@@ -272,33 +279,44 @@ namespace LightBar
         }
     }
 
-    // ===================================================================== лампа + автоматизация
+    // ===================================================================== лампы + автоматизация
+    // Ламп может быть несколько. Программа держит открытыми все подключённые лампы. Команды окна,
+    // трея и API идут целевым лампам: всем сразу (settings.Lamp пусто) или одной, по серийному
+    // номеру. Автоматика блокировки и сна гасит и возвращает все лампы, каждой — её собственный свет.
+    // Окно и API показывают состояние главной лампы — первой из целевых (лампы упорядочены по SN).
     public class LampController
     {
         readonly AppSettings settings;
-        LightBarDevice dev;
+        readonly List<LightBarDevice> devs = new List<LightBarDevice>();
+        // пути HID на момент последнего опроса: по их изменению видно, что лампу подключили или отключили
+        List<string> seenPaths = new List<string>();
 
         public event EventHandler Changed;   // статус, подключение или состояние лампы
         public string Status = "";
 
-        // автоматическое выключение
+        // автоматическое выключение; свет каждой лампы хранится по её серийному номеру
         bool locked, suspended, autoOff;
-        LightState autoSaved;
+        Dictionary<string, LightState> autoSaved = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, LightState> pendingRestore = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
         // ручное выключение
-        LightState manualSaved;
+        readonly Dictionary<string, LightState> manualSaved = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
 
         readonly System.Windows.Forms.Timer reconnectTimer = new System.Windows.Forms.Timer();
         int restoreAttempts;
 
-        // Сеанс не на консоли (компьютером пользуется другой пользователь Windows): лампу не трогаем,
+        // Сеанс не на консоли (компьютером пользуется другой пользователь Windows): лампы не трогаем,
         // при возвращении возвращаем своё состояние. См. SessionInfo.
         bool inactive;
-        LightState inactiveSaved;
+        Dictionary<string, LightState> inactiveSaved = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
         readonly System.Windows.Forms.Timer sessionTimer = new System.Windows.Forms.Timer();
+        int sessionTicks;
         // блокировку обрабатываем с задержкой: при смене пользователя за ней идёт отключение консоли,
-        // и тогда гасить лампу не надо — она переходит другому пользователю
+        // и тогда гасить лампы не надо — они переходят другому пользователю
         readonly System.Windows.Forms.Timer lockTimer = new System.Windows.Forms.Timer();
         const string InactiveStatus = "Компьютером пользуется другой пользователь: лампу не трогаю";
+
+        // на время одного запроса API: "" — все лампы, иначе серийный номер; null — как в настройках
+        string lampOverride;
 
         public LampController(AppSettings s)
         {
@@ -306,129 +324,268 @@ namespace LightBar
             reconnectTimer.Interval = 2000;
             reconnectTimer.Tick += delegate { OnReconnectTick(); };
             sessionTimer.Interval = 1000;
-            sessionTimer.Tick += delegate { CheckSession(); };
+            sessionTimer.Tick += delegate { CheckSession(); if (++sessionTicks % 3 == 0) ScanForChanges(); };
             sessionTimer.Start();
             lockTimer.Interval = 1500;
             lockTimer.Tick += delegate { lockTimer.Stop(); CheckSession(); Evaluate(); };
-        }
-
-        /// <summary>Сеанс этой копии не на консоли: лампой управляет копия другого пользователя.</summary>
-        public bool Inactive { get { return inactive; } }
-
-        /// <summary>Проверить, на консоли ли наш сеанс, и обработать переход. Зовётся раз в секунду
-        /// и при событиях смены сеанса.</summary>
-        public void CheckSession()
-        {
-            bool active = SessionInfo.IsActiveConsole;
-            if (!active && !inactive)
-            {
-                // запомнить свой свет, пока лампа ещё наша; если она погашена блокировкой — свет до блокировки
-                LightState mine = autoOff ? autoSaved : (dev != null ? ReadState() : null);
-                inactive = true;
-                inactiveSaved = mine;
-                pendingRestore = null;
-                lockTimer.Stop();
-                reconnectTimer.Stop();
-                DropDevice();
-                Status = InactiveStatus;
-                Raise();
-            }
-            else if (active && inactive)
-            {
-                inactive = false;
-                LightState mine = inactiveSaved;
-                inactiveSaved = null;
-                if (ShouldBeOff)
-                {
-                    // вернулись на экран блокировки: погасить, а после разблокировки вернуть свой свет
-                    if (!autoOff) { autoSaved = mine; autoOff = true; }
-                    LightState cur = ReadState();
-                    if (cur != null && !cur.IsDark) Run(delegate(LightBarDevice d) { d.FadeTo(cur, Dark(), Fade); });
-                    Status = "Лампа погашена автоматически (блокировка)";
-                }
-                else
-                {
-                    autoOff = false;
-                    autoSaved = null;
-                    if (mine != null) { pendingRestore = mine; restoreAttempts = 0; TryRestore(); }
-                    else Connect();
-                }
-                Raise();
-            }
         }
 
         int Fade { get { return settings.FadeEnabled ? Math.Max(0, Math.Min(3000, settings.FadeMs)) : 0; } }
 
         static LightState Dark() { return new LightState { Effect = RgbEffect.Off }; }
 
-        public bool Connected { get { return dev != null; } }
-        public LightBarDevice Device { get { return dev; } }
+        // ---------- какие лампы ----------
+        /// <summary>Есть хотя бы одна целевая лампа.</summary>
+        public bool Connected { get { return Targets().Count > 0; } }
+        /// <summary>Главная лампа: первая из целевых; null — нет ни одной.</summary>
+        public LightBarDevice Device { get { List<LightBarDevice> t = Targets(); return t.Count > 0 ? t[0] : null; } }
+        /// <summary>Все подключённые лампы по порядку серийных номеров.</summary>
+        public List<LightBarDevice> Lamps { get { return new List<LightBarDevice>(devs); } }
+        /// <summary>Сеанс этой копии не на консоли: лампами управляет копия другого пользователя.</summary>
+        public bool Inactive { get { return inactive; } }
         public bool IsAutoOff { get { return autoOff; } }
+
+        /// <summary>Какими лампами управлять сейчас: "" — всеми, иначе серийный номер.</summary>
+        public string TargetSerial { get { return lampOverride ?? settings.Lamp ?? ""; } }
+
+        List<LightBarDevice> Targets()
+        {
+            string sn = TargetSerial;
+            if (sn == "") return new List<LightBarDevice>(devs);
+            return devs.FindAll(delegate(LightBarDevice d) { return string.Equals(d.Serial, sn, StringComparison.OrdinalIgnoreCase); });
+        }
+
+        LightBarDevice BySerial(string sn)
+        {
+            return devs.Find(delegate(LightBarDevice d) { return string.Equals(d.Serial, sn, StringComparison.OrdinalIgnoreCase); });
+        }
+
+        /// <summary>Подключена ли лампа с таким серийным номером.</summary>
+        public bool HasLamp(string serial) { return BySerial(serial) != null; }
+
+        /// <summary>Выбрать, какими лампами управлять: "" — всеми, иначе серийный номер. Сохраняется в настройках.</summary>
+        public void SetTarget(string serial)
+        {
+            settings.Lamp = serial ?? "";
+            settings.Save();
+            UpdateStatus();
+            Raise();
+        }
+
+        /// <summary>Выполнить f для других целевых ламп (запрос API с полем lamp); serial null — как в настройках.</summary>
+        public T WithTarget<T>(string serial, Func<T> f)
+        {
+            string prev = lampOverride;
+            lampOverride = serial;
+            try { return f(); }
+            finally { lampOverride = prev; }
+        }
 
         void Raise() { if (Changed != null) Changed(this, EventArgs.Empty); }
 
-        /// <summary>Закрыть текущее подключение (дескриптор HID), например после ошибки.</summary>
-        void DropDevice()
+        void UpdateStatus()
         {
-            if (dev == null) return;
-            try { dev.Dispose(); } catch { }
-            dev = null;
+            if (inactive) { Status = InactiveStatus; return; }
+            if (devs.Count == 0)
+            {
+                if (Status == "" || !Status.StartsWith("Ошибка")) Status = "Лампа не найдена, ищу…";
+                return;
+            }
+            if (Targets().Count == 0) { Status = "Выбранная лампа SN " + TargetSerial + " не подключена"; return; }
+            if (devs.Count == 1)
+            {
+                LightBarDevice d = devs[0];
+                Status = string.Format("{0} ({1}), SN {2}, прошивка {3}", d.Info.ProductName, d.Info.ModelName, d.Serial, d.Info.FirmwareVersion);
+                return;
+            }
+            Status = string.Format("Подключено ламп: {0}. {1}", devs.Count,
+                TargetSerial == "" ? "Команды идут всем сразу." : "Команды идут лампе SN " + TargetSerial + ".");
         }
 
-        public bool Connect()
+        string Fail(LightBarDevice d, Exception ex)
         {
-            DropDevice();
-            if (inactive) { Status = InactiveStatus; Raise(); return false; }
+            return devs.Count > 1 ? "Ошибка, лампа SN " + d.Serial + ": " + ex.Message : "Ошибка: " + ex.Message;
+        }
+
+        // ---------- подключение ----------
+        void DropDevice(LightBarDevice d)
+        {
+            devs.Remove(d);
+            try { d.Dispose(); } catch { }
+        }
+
+        void DropAll()
+        {
+            foreach (LightBarDevice d in devs.ToArray()) DropDevice(d);
+        }
+
+        /// <summary>Открыть лампы, которых ещё нет в списке.</summary>
+        void OpenNew()
+        {
+            List<string> known = devs.ConvertAll(delegate(LightBarDevice d) { return d.Info.DevicePath; });
             try
             {
-                dev = LightBarDevice.Find(settings.Serial);
-                if (dev == null && !string.IsNullOrEmpty(settings.Serial)) dev = LightBarDevice.Find(null);
+                seenPaths = LightBarDevice.DevicePaths();
+                devs.AddRange(LightBarDevice.OpenAll(known));
             }
-            catch (Exception ex) { dev = null; Status = "Ошибка поиска лампы: " + ex.Message; }
-            if (dev != null)
-            {
-                Status = string.Format("{0} ({1}), SN {2}, прошивка {3}", dev.Info.ProductName, dev.Info.ModelName, dev.Serial, dev.Info.FirmwareVersion);
-                if (settings.Serial != dev.Serial) { settings.Serial = dev.Serial; settings.Save(); }
-            }
-            else if (Status == "" || !Status.StartsWith("Ошибка")) Status = "Лампа не найдена, ищу…";
-            if (dev == null) reconnectTimer.Start();
-            Raise();
-            return dev != null;
+            catch (Exception ex) { Status = "Ошибка поиска лампы: " + ex.Message; }
+            devs.Sort(delegate(LightBarDevice a, LightBarDevice b) { return string.Compare(a.Serial, b.Serial, StringComparison.OrdinalIgnoreCase); });
         }
 
-        /// <summary>Выполнить действие с лампой; при ошибке — переподключиться и повторить один раз.</summary>
-        public bool Run(Action<LightBarDevice> action)
+        /// <summary>Закрыть все дескрипторы и найти лампы заново. true — есть целевая лампа.</summary>
+        public bool Connect()
+        {
+            DropAll();
+            if (inactive) { Status = InactiveStatus; Raise(); return false; }
+            Status = "";
+            OpenNew();
+            UpdateStatus();
+            if (devs.Count == 0) reconnectTimer.Start();
+            Raise();
+            return Connected;
+        }
+
+        /// <summary>Раз в 3 секунды: подключили новую лампу или отключили старую? Лампам при этом ничего
+        /// не отправляется — только перечисление устройств.</summary>
+        void ScanForChanges()
+        {
+            if (inactive || devs.Count == 0) return;   // без ламп поиском занят reconnectTimer
+            List<string> now;
+            try { now = LightBarDevice.DevicePaths(); }
+            catch { return; }
+            if (SamePaths(now, seenPaths)) return;
+            foreach (LightBarDevice d in devs.ToArray())
+                if (!now.Exists(delegate(string p) { return string.Equals(p, d.Info.DevicePath, StringComparison.OrdinalIgnoreCase); }))
+                    DropDevice(d);
+            OpenNew();
+            DarkenNewWhileAutoOff();
+            UpdateStatus();
+            if (devs.Count == 0) reconnectTimer.Start();
+            Raise();
+        }
+
+        /// <summary>Лампу подключили, пока остальные погашены блокировкой или сном: погасить и её,
+        /// а её свет вернуть вместе со всеми.</summary>
+        void DarkenNewWhileAutoOff()
+        {
+            if (!autoOff) return;
+            List<LightBarDevice> fresh = devs.FindAll(delegate(LightBarDevice d) { return !autoSaved.ContainsKey(d.Serial); });
+            if (fresh.Count == 0) return;
+            Dictionary<string, LightState> cur = ReadStates(fresh);
+            foreach (KeyValuePair<string, LightState> kv in cur) autoSaved[kv.Key] = kv.Value;
+            FadeEach(cur, Same(cur, Dark()), Fade);
+        }
+
+        static bool SamePaths(List<string> a, List<string> b)
+        {
+            if (a.Count != b.Count) return false;
+            foreach (string p in a)
+                if (!b.Exists(delegate(string q) { return string.Equals(p, q, StringComparison.OrdinalIgnoreCase); })) return false;
+            return true;
+        }
+
+        /// <summary>Действие с одной лампой; при ошибке — переоткрыть её и повторить один раз.</summary>
+        bool RunOne(LightBarDevice d, Action<LightBarDevice> action)
+        {
+            try { action(d); return true; }
+            catch (Exception ex)
+            {
+                Status = Fail(d, ex);
+                string sn = d.Serial;
+                DropDevice(d);
+                OpenNew();
+                LightBarDevice again = BySerial(sn);
+                if (again == null) return false;
+                try { action(again); return true; }
+                catch (Exception ex2) { Status = Fail(again, ex2); DropDevice(again); return false; }
+            }
+        }
+
+        bool EnsureConnected()
         {
             if (inactive) { Status = InactiveStatus; return false; }
-            for (int attempt = 0; attempt < 2; attempt++)
-            {
-                if (dev == null && !Connect()) return false;
-                try { action(dev); return true; }
-                catch (Exception ex)
-                {
-                    Status = "Ошибка: " + ex.Message;
-                    DropDevice();
-                }
-            }
-            reconnectTimer.Start();
-            Raise();
-            return false;
+            if (devs.Count == 0 && !Connect()) return false;
+            if (Targets().Count == 0) { UpdateStatus(); return false; }
+            return true;
         }
 
+        /// <summary>Выполнить действие с каждой целевой лампой; при ошибке — переподключиться и повторить
+        /// один раз. true — получилось со всеми.</summary>
+        public bool Run(Action<LightBarDevice> action)
+        {
+            if (!EnsureConnected()) return false;
+            bool all = true;
+            foreach (LightBarDevice d in Targets()) all &= RunOne(d, action);
+            if (!all) { reconnectTimer.Start(); Raise(); }
+            return all;
+        }
+
+        /// <summary>Свет главной лампы; null — недоступна.</summary>
         public LightState ReadState()
         {
+            if (!EnsureConnected()) return null;
             LightState s = null;
-            Run(delegate(LightBarDevice d) { s = d.GetState(); });
+            RunOne(Targets()[0], delegate(LightBarDevice d) { s = d.GetState(); });
             return s;
+        }
+
+        /// <summary>Свет каждой лампы из списка по серийному номеру; лампы, которые не ответили, пропущены.</summary>
+        Dictionary<string, LightState> ReadStates(List<LightBarDevice> list)
+        {
+            Dictionary<string, LightState> res = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+            foreach (LightBarDevice d in list)
+            {
+                string sn = d.Serial;
+                LightState s = null;
+                if (RunOne(d, delegate(LightBarDevice x) { s = x.GetState(); }) && s != null) res[sn] = s;
+            }
+            return res;
+        }
+
+        /// <summary>Плавный переход сразу на нескольких лампах (по серийным номерам): from — откуда
+        /// (нет записи — сразу в цель), to — куда. Лампы с ошибкой закрываются и ищутся заново.
+        /// Возвращает серийные номера ламп, где переход прошёл.</summary>
+        List<string> FadeEach(Dictionary<string, LightState> from, Dictionary<string, LightState> to, int fadeMs)
+        {
+            List<LightBarDevice> list = new List<LightBarDevice>();
+            List<LightState> f = new List<LightState>(), t = new List<LightState>();
+            foreach (KeyValuePair<string, LightState> kv in to)
+            {
+                LightBarDevice d = BySerial(kv.Key);
+                if (d == null) continue;
+                LightState fs;
+                list.Add(d);
+                f.Add(from.TryGetValue(kv.Key, out fs) ? fs : null);
+                t.Add(kv.Value);
+            }
+            List<string> ok = new List<string>();
+            if (list.Count == 0) return ok;
+            Dictionary<LightBarDevice, Exception> failed = LightBarDevice.FadeAll(list, f, t, fadeMs);
+            foreach (LightBarDevice d in list)
+            {
+                Exception ex;
+                if (failed.TryGetValue(d, out ex)) { Status = Fail(d, ex); DropDevice(d); }
+                else ok.Add(d.Serial);
+            }
+            if (failed.Count > 0) { OpenNew(); reconnectTimer.Start(); }
+            return ok;
+        }
+
+        static Dictionary<string, LightState> Same(Dictionary<string, LightState> keys, LightState value)
+        {
+            Dictionary<string, LightState> res = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+            foreach (string k in keys.Keys) res[k] = value;
+            return res;
         }
 
         void OnReconnectTick()
         {
             if (inactive) { reconnectTimer.Stop(); return; }
-            if (dev == null && !Connect()) return;
+            if (devs.Count == 0) { Connect(); if (devs.Count == 0) return; }
+            DarkenNewWhileAutoOff();
             // подключились: если ждём восстановления после сна — пробуем
-            if (pendingRestore != null) TryRestore();
-            if (dev != null && pendingRestore == null) reconnectTimer.Stop();
+            if (pendingRestore.Count > 0) TryRestore();
+            if (devs.Count > 0 && pendingRestore.Count == 0) reconnectTimer.Stop();
         }
 
         // ---------- ручное вкл/выкл ----------
@@ -442,59 +599,113 @@ namespace LightBar
         public AppSettings Settings { get { return settings; } }
         public void Notify() { Raise(); }
 
+        /// <summary>Главная лампа светит — выключить целевые лампы, иначе включить.</summary>
         public void TogglePower()
         {
             LightState cur = ReadState();
             if (cur == null) return;
-            if (cur.IsDark) TurnOn(cur, Fade); else TurnOff(cur, Fade);
+            if (cur.IsDark) TurnOn(Fade); else TurnOff(Fade);
         }
 
+        /// <summary>Включить погашенные целевые лампы: каждой вернуть её свет до выключения
+        /// (или первый пресет).</summary>
         public bool TurnOn(int fadeMs)
         {
-            LightState cur = ReadState();
-            return cur != null && TurnOn(cur, fadeMs);
+            if (!EnsureConnected()) return false;
+            List<LightBarDevice> list = Targets();
+            Dictionary<string, LightState> cur = ReadStates(list), to = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, LightState> kv in cur)
+            {
+                if (!kv.Value.IsDark) continue;
+                LightState target;
+                if (!manualSaved.TryGetValue(kv.Key, out target) || target == null || target.IsDark)
+                {
+                    PresetData p = settings.Presets.Count > 0 ? settings.Presets[0] : new PresetData("", 60, 5000, RgbEffect.Off, 0, 0, 0);
+                    target = p.ToState();
+                }
+                to[kv.Key] = target;
+            }
+            List<string> ok = FadeEach(cur, to, fadeMs);
+            foreach (string sn in ok) manualSaved.Remove(sn);
+            Raise();
+            return cur.Count == list.Count && ok.Count == to.Count;
         }
 
+        /// <summary>Выключить целевые лампы, запомнив свет каждой.</summary>
         public bool TurnOff(int fadeMs)
         {
-            LightState cur = ReadState();
-            return cur != null && TurnOff(cur, fadeMs);
-        }
-
-        bool TurnOn(LightState cur, int fadeMs)
-        {
-            if (!cur.IsDark) return true;
-            LightState target = manualSaved;
-            if (target == null || target.IsDark)
-            {
-                PresetData p = settings.Presets.Count > 0 ? settings.Presets[0] : new PresetData("", 60, 5000, RgbEffect.Off, 0, 0, 0);
-                target = p.ToState();
-            }
-            bool ok = Run(delegate(LightBarDevice d) { d.FadeTo(cur, target, fadeMs); });
-            if (ok) manualSaved = null;
+            if (!EnsureConnected()) return false;
+            List<LightBarDevice> list = Targets();
+            Dictionary<string, LightState> cur = ReadStates(list);
+            foreach (KeyValuePair<string, LightState> kv in cur)
+                if (!kv.Value.IsDark) manualSaved[kv.Key] = kv.Value;
+            List<string> ok = FadeEach(cur, Same(cur, Dark()), fadeMs);
             Raise();
-            return ok;
+            return cur.Count == list.Count && ok.Count == cur.Count;
         }
 
-        bool TurnOff(LightState cur, int fadeMs)
-        {
-            if (!cur.IsDark) manualSaved = cur;
-            bool ok = Run(delegate(LightBarDevice d) { d.FadeTo(cur, Dark(), fadeMs); });
-            Raise();
-            return ok;
-        }
-
+        /// <summary>Плавно перевести все целевые лампы в одно состояние.</summary>
         public bool ApplyState(LightState target, int fadeMs)
         {
-            bool ok = Run(delegate(LightBarDevice d) { d.FadeTo(target, fadeMs); });
-            if (ok) manualSaved = null;
+            if (!EnsureConnected()) return false;
+            List<LightBarDevice> list = Targets();
+            Dictionary<string, LightState> cur = ReadStates(list), to = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+            foreach (LightBarDevice d in list) to[d.Serial] = target;
+            List<string> ok = FadeEach(cur, to, fadeMs);
+            foreach (string sn in ok) manualSaved.Remove(sn);
             Raise();
-            return ok;
+            return ok.Count == list.Count;
         }
 
         public void ApplyPreset(PresetData p)
         {
             ApplyState(p.ToState(), Fade);
+        }
+
+        // ---------- сеанс Windows ----------
+        /// <summary>Проверить, на консоли ли наш сеанс, и обработать переход. Зовётся раз в секунду
+        /// и при событиях смены сеанса.</summary>
+        public void CheckSession()
+        {
+            bool active = SessionInfo.IsActiveConsole;
+            if (!active && !inactive)
+            {
+                // запомнить свой свет, пока лампы ещё наши; если они погашены блокировкой — свет до блокировки
+                Dictionary<string, LightState> mine = autoOff
+                    ? new Dictionary<string, LightState>(autoSaved, StringComparer.OrdinalIgnoreCase)
+                    : ReadStates(new List<LightBarDevice>(devs));
+                inactive = true;
+                inactiveSaved = mine;
+                pendingRestore.Clear();
+                lockTimer.Stop();
+                reconnectTimer.Stop();
+                DropAll();
+                Status = InactiveStatus;
+                Raise();
+            }
+            else if (active && inactive)
+            {
+                inactive = false;
+                Dictionary<string, LightState> mine = inactiveSaved;
+                inactiveSaved = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+                Connect();
+                if (ShouldBeOff)
+                {
+                    // вернулись на экран блокировки: погасить, а после разблокировки вернуть свой свет
+                    if (!autoOff) { autoSaved = mine; autoOff = true; }
+                    Dictionary<string, LightState> cur = ReadStates(new List<LightBarDevice>(devs)), lit = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+                    foreach (KeyValuePair<string, LightState> kv in cur) if (!kv.Value.IsDark) lit[kv.Key] = kv.Value;
+                    FadeEach(lit, Same(lit, Dark()), Fade);
+                    Status = "Лампа погашена автоматически (блокировка)";
+                }
+                else
+                {
+                    autoOff = false;
+                    autoSaved.Clear();
+                    if (mine.Count > 0) { pendingRestore = mine; restoreAttempts = 0; TryRestore(); }
+                }
+                Raise();
+            }
         }
 
         // ---------- автоматизация: блокировка и сон ----------
@@ -509,18 +720,18 @@ namespace LightBar
             get { return (locked && settings.OffOnLock) || (suspended && settings.OffOnSleep); }
         }
 
-        LightState pendingRestore;
-
         void Evaluate()
         {
             if (inactive) return;   // не наш компьютер сейчас; при возвращении CheckSession всё пересчитает
             if (ShouldBeOff && !autoOff)
             {
-                LightState cur = ReadState();
+                // все лампы, а не только целевые: автоматика гасит всё
+                if (devs.Count == 0) Connect();
+                Dictionary<string, LightState> cur = ReadStates(new List<LightBarDevice>(devs));
                 autoSaved = cur;
                 autoOff = true;
-                pendingRestore = null;
-                Run(delegate(LightBarDevice d) { d.FadeTo(cur, Dark(), Fade); });
+                pendingRestore.Clear();
+                FadeEach(cur, Same(cur, Dark()), Fade);
                 Status = "Лампа погашена автоматически (" + (suspended ? "сон" : "блокировка") + ")";
                 Raise();
             }
@@ -528,7 +739,7 @@ namespace LightBar
             {
                 autoOff = false;
                 pendingRestore = autoSaved;
-                autoSaved = null;
+                autoSaved = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
                 restoreAttempts = 0;
                 TryRestore();
             }
@@ -536,17 +747,20 @@ namespace LightBar
 
         void TryRestore()
         {
-            if (pendingRestore == null) return;
-            LightState s = pendingRestore;
-            // после сна USB может появиться не сразу — пробуем до ~30 секунд; старый дескриптор после сна недействителен
-            DropDevice();
-            if (Run(delegate(LightBarDevice d) { d.FadeTo(s, Fade); }))
+            if (pendingRestore.Count == 0) return;
+            // после сна USB может появиться не сразу — пробуем до ~30 секунд; старые дескрипторы после сна недействительны
+            DropAll();
+            OpenNew();
+            Dictionary<string, LightState> ready = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, LightState> kv in pendingRestore) if (BySerial(kv.Key) != null) ready[kv.Key] = kv.Value;
+            if (ready.Count > 0)
             {
-                pendingRestore = null;
-                Raise();   // Run уже подключился заново: статус и окно обновятся
+                Dictionary<string, LightState> cur = ReadStates(devs.FindAll(delegate(LightBarDevice d) { return ready.ContainsKey(d.Serial); }));
+                foreach (string sn in FadeEach(cur, ready, Fade)) pendingRestore.Remove(sn);
             }
+            if (pendingRestore.Count == 0) UpdateStatus();
             else if (++restoreAttempts < 15) reconnectTimer.Start();
-            else { pendingRestore = null; Status = "Не удалось восстановить свет после сна/блокировки"; }
+            else { pendingRestore.Clear(); Status = "Не удалось восстановить свет после сна/блокировки"; }
             Raise();
         }
     }
@@ -598,7 +812,10 @@ namespace LightBar
 
         TrackBar trkBright, trkKelvin;
         Label lblBright, lblKelvin, lblStatus;
-        ComboBox cmbEffect, cmbPreset;
+        ComboBox cmbEffect, cmbPreset, cmbLamp;
+        // серийные номера пунктов cmbLamp ("" — все лампы) и то, из чего список построен
+        readonly List<string> lampChoices = new List<string>();
+        string lampListKey;
         Button btnColor, btnPower;
         Panel pnlSwatch;
         CheckBox chkTray, chkAutostart, chkOffLock, chkOffSleep, chkFade, chkApi;
@@ -650,6 +867,12 @@ namespace LightBar
         void BuildUi()
         {
             int y = 10;
+            Controls.Add(new Label { Text = "Лампа", Left = 22, Top = y + 4, Width = 76 });
+            cmbLamp = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Left = 110, Top = y, Width = 320 };
+            cmbLamp.SelectedIndexChanged += delegate { if (!updatingUi) OnLampSelected(); };
+            Controls.Add(cmbLamp);
+            y += 32;
+
             GroupBox gWhite = Group("Белый свет", ref y, 112);
             trkBright = Track(gWhite, 22, 0, 100, 10, 1, 10);
             lblBright = Value(gWhite, 22);
@@ -788,6 +1011,19 @@ namespace LightBar
                 presets.DropDownItems.Add(new ToolStripMenuItem(p.Name, null, delegate { lamp.ApplyPreset(pp); }));
             }
             trayMenu.Items.Add(presets);
+            List<LightBarDevice> lamps = lamp.Lamps;
+            if (lamps.Count > 1 || settings.Lamp != "")
+            {
+                ToolStripMenuItem which = new ToolStripMenuItem("Лампа") { Enabled = !lamp.Inactive };
+                which.DropDownItems.Add(new ToolStripMenuItem("Все лампы (" + lamps.Count + ")", null, delegate { lamp.SetTarget(""); }) { Checked = settings.Lamp == "" });
+                foreach (LightBarDevice d in lamps)
+                {
+                    string sn = d.Serial;
+                    which.DropDownItems.Add(new ToolStripMenuItem("SN " + sn, null, delegate { lamp.SetTarget(sn); })
+                        { Checked = string.Equals(settings.Lamp, sn, StringComparison.OrdinalIgnoreCase) });
+                }
+                trayMenu.Items.Add(which);
+            }
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add(new ToolStripMenuItem("Гасить при блокировке", null, delegate { chkOffLock.Checked = !chkOffLock.Checked; }) { Checked = settings.OffOnLock });
             trayMenu.Items.Add(new ToolStripMenuItem("Гасить при сне", null, delegate { chkOffSleep.Checked = !chkOffSleep.Checked; }) { Checked = settings.OffOnSleep });
@@ -876,8 +1112,50 @@ namespace LightBar
         }
 
         // ---------------- синхронизация с лампой ----------------
+        /// <summary>Список ламп в окне. Перестраивается, только когда изменился набор ламп или выбор:
+        /// лампам при этом ничего не отправляется.</summary>
+        void RebuildLampList()
+        {
+            List<LightBarDevice> lamps = lamp.Lamps;
+            string key = settings.Lamp + "|" + string.Join(",", lamps.ConvertAll(delegate(LightBarDevice d) { return d.Serial; }).ToArray());
+            cmbLamp.Enabled = !lamp.Inactive && (lamps.Count > 1 || settings.Lamp != "");
+            if (key == lampListKey) return;
+            lampListKey = key;
+
+            updatingUi = true;
+            try
+            {
+                cmbLamp.Items.Clear();
+                lampChoices.Clear();
+                cmbLamp.Items.Add(lamps.Count == 1 ? "Все лампы (подключена одна)" : "Все лампы сразу (" + lamps.Count + ")");
+                lampChoices.Add("");
+                foreach (LightBarDevice d in lamps)
+                {
+                    cmbLamp.Items.Add(string.Format("SN {0} — {1}", d.Serial, d.Info.ModelName));
+                    lampChoices.Add(d.Serial);
+                }
+                if (settings.Lamp != "" && !lamp.HasLamp(settings.Lamp))
+                {
+                    cmbLamp.Items.Add("SN " + settings.Lamp + " — не подключена");
+                    lampChoices.Add(settings.Lamp);
+                }
+                int sel = lampChoices.FindIndex(delegate(string sn) { return string.Equals(sn, settings.Lamp, StringComparison.OrdinalIgnoreCase); });
+                cmbLamp.SelectedIndex = sel < 0 ? 0 : sel;
+            }
+            finally { updatingUi = false; }
+        }
+
+        void OnLampSelected()
+        {
+            int i = cmbLamp.SelectedIndex;
+            if (i < 0 || i >= lampChoices.Count) return;
+            if (string.Equals(lampChoices[i], settings.Lamp, StringComparison.OrdinalIgnoreCase)) return;
+            lamp.SetTarget(lampChoices[i]);   // Changed → RefreshFromLamp: ползунки покажут выбранную лампу
+        }
+
         void RefreshFromLamp()
         {
+            RebuildLampList();
             lblStatus.Text = lamp.Status;
             bool ok = lamp.Connected;
             foreach (Control c in new Control[] { trkBright, trkKelvin, cmbEffect, btnColor, btnPower, cmbPreset })

@@ -28,6 +28,8 @@ namespace LightBar
             "POST /api/toggle  {fade}",
             "GET  /api/presets",
             "POST /api/preset  {name, fade}",
+            "GET  /api/lamps                        подключённые лампы",
+            "любой запрос: lamp = 'all' или серийный номер (без него — лампы, выбранные в окне)",
         };
 
         public ApiHandler(LampController lamp, Control ui)
@@ -54,6 +56,24 @@ namespace LightBar
         {
             try
             {
+                // какими лампами: поле lamp ("all" — все, иначе серийный номер); без него — как в окне
+                string want = GetString(body, "lamp"), sel = null;
+                if (want != null)
+                {
+                    want = want.Trim();
+                    if (want == "" || string.Equals(want, "all", StringComparison.OrdinalIgnoreCase)) sel = "";
+                    else if (lamp.Inactive) return Unavailable();
+                    else if (!lamp.HasLamp(want)) return ApiResult.Error(404, "lamp not connected: " + want + ", see GET /api/lamps");
+                    else sel = want;
+                }
+                return lamp.WithTarget(sel, () => Dispatch(method, path, body));
+            }
+            catch (ApiBadRequest ex) { return ApiResult.Error(400, ex.Message); }
+        }
+
+        ApiResult Dispatch(string method, string path, Dictionary<string, object> body)
+        {
+            {
                 switch (path)
                 {
                     case "/":
@@ -66,6 +86,10 @@ namespace LightBar
                     case "/api/status":
                         if (method != "GET") return MethodNotAllowed();
                         return StatusResult();
+
+                    case "/api/lamps":
+                        if (method != "GET") return MethodNotAllowed();
+                        return LampsResult();
 
                     case "/api/presets":
                         if (method != "GET") return MethodNotAllowed();
@@ -109,7 +133,6 @@ namespace LightBar
                         return ApiResult.Error(404, "unknown endpoint, see GET /api");
                 }
             }
-            catch (ApiBadRequest ex) { return ApiResult.Error(400, ex.Message); }
         }
 
         // ---------------- команды ----------------
@@ -181,24 +204,60 @@ namespace LightBar
 
         ApiResult Done(bool ok) { return ok ? StatusResult() : Unavailable(); }
 
+        /// <summary>Состояние главной лампы (первой из целевых). target — "all" или серийный номер,
+        /// lamps — сколько ламп подключено.</summary>
         ApiResult StatusResult()
         {
             Dictionary<string, object> s = new Dictionary<string, object>();
             s["connected"] = lamp.Connected;
             s["autoOff"] = lamp.IsAutoOff;
             s["fadeMs"] = lamp.DefaultFade;
+            s["target"] = TargetName();
+            s["lamps"] = lamp.Lamps.Count;
             if (!lamp.Connected) { s["status"] = lamp.Status; return ApiResult.Ok(s); }
 
-            LightBarDevice d = lamp.Device;
+            s["device"] = DeviceJson(lamp.Device);
+            LightState st = lamp.ReadState();
+            if (st == null) { s["connected"] = false; s["status"] = lamp.Status; return ApiResult.Ok(s); }
+            AddLight(s, st);
+            return ApiResult.Ok(s);
+        }
+
+        /// <summary>Все подключённые лампы, у каждой — её свет; target — куда идут команды без поля lamp.</summary>
+        ApiResult LampsResult()
+        {
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["target"] = TargetName();
+            List<object> list = new List<object>();
+            if (!lamp.Inactive && lamp.Lamps.Count == 0) lamp.Connect();
+            foreach (LightBarDevice d in lamp.Lamps)
+            {
+                Dictionary<string, object> j = DeviceJson(d);
+                string sn = d.Serial;
+                LightState st = lamp.WithTarget(sn, () => lamp.ReadState());
+                j["connected"] = st != null;
+                if (st != null) AddLight(j, st);
+                list.Add(j);
+            }
+            res["lamps"] = list;
+            if (list.Count == 0) res["status"] = lamp.Status;
+            return ApiResult.Ok(res);
+        }
+
+        string TargetName() { return lamp.TargetSerial == "" ? "all" : lamp.TargetSerial; }
+
+        static Dictionary<string, object> DeviceJson(LightBarDevice d)
+        {
             Dictionary<string, object> dev = new Dictionary<string, object>();
             dev["serial"] = d.Serial;
             dev["model"] = d.Info.ModelName;
             dev["product"] = d.Info.ProductName;
             dev["firmware"] = d.Info.FirmwareVersion;
-            s["device"] = dev;
+            return dev;
+        }
 
-            LightState st = lamp.ReadState();
-            if (st == null) { s["connected"] = false; s["status"] = lamp.Status; return ApiResult.Ok(s); }
+        static void AddLight(Dictionary<string, object> s, LightState st)
+        {
             int br, k;
             LightBarDevice.ChannelsToWhite(st.Cold, st.Warm, out br, out k);
             s["on"] = !st.IsDark;
@@ -216,7 +275,6 @@ namespace LightBar
             rgb["r"] = (int)st.R; rgb["g"] = (int)st.G; rgb["b"] = (int)st.B;
             rgb["color"] = string.Format("#{0:x2}{1:x2}{2:x2}", st.R, st.G, st.B);
             s["rgb"] = rgb;
-            return ApiResult.Ok(s);
         }
 
         ApiResult Unavailable() { return ApiResult.Error(503, "lamp unavailable: " + lamp.Status); }

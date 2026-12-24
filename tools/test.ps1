@@ -137,6 +137,16 @@ Test-Case 'старый формат без версии → поля допис
     Assert-Equal 'settings.json,settings.json.v0.bak' ($r.Files -join ',') 'файлы'
     Assert-Equal $old ([IO.File]::ReadAllText("$path.v0.bak")) 'содержимое .v0.bak'
 }
+Test-Case 'формат 1 → 2: Serial заменён на Lamp, команды всем лампам, копия .v1.bak' {
+    $path = New-SettingsFile 'v1' '{"SettingsVersion": 1, "Serial": "W3LAHK000000", "FadeMs": 500}'
+    $r = Read-Settings $path
+    Assert ($null -eq $r.Warning) "предупреждение: $($r.Warning)"
+    Assert-Equal $current (Get-FileVersion $r.Json) 'SettingsVersion в файле'
+    Assert-Equal '' $r.Settings.Lamp 'Lamp'
+    Assert ($r.Json -match '"Lamp"' -and $r.Json -notmatch '"Serial"') 'в файле должно быть Lamp и не быть Serial'
+    Assert-Equal 500 $r.Settings.FadeMs 'FadeMs'
+    Assert-Equal 'settings.json,settings.json.v1.bak' ($r.Files -join ',') 'файлы'
+}
 Test-Case 'текущая версия без одного поля → поле дописано, без копии' {
     $r = Read-Settings (New-SettingsFile 'missing' ($script:fresh -replace '(?m)^\s*"ApiPort":[^\r\n]*\r?\n', ''))
     Assert ($r.Json -match '"ApiPort":\s*47370') 'ApiPort не дописан'

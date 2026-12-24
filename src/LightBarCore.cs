@@ -77,7 +77,10 @@ namespace LightBar
         const byte ZoneRgb = 0, ZoneWhite = 1;
         const int ReplyTimeoutMs = 500;
 
-        static readonly object Sync = new object();
+        // Поиск ламп — один на процесс; обмен с лампой — под замком этой лампы, поэтому несколько
+        // ламп можно вести одновременно (FadeAll), а одну лампу не перебивают из двух потоков.
+        static readonly object EnumSync = new object();
+        readonly object sync = new object();
 
         public readonly DeviceInfo Info;
         readonly HidDevice hid;
@@ -98,18 +101,33 @@ namespace LightBar
             Info = i;
         }
 
-        public void Dispose() { lock (Sync) hid.Dispose(); }
+        public void Dispose() { lock (sync) hid.Dispose(); }
 
         // ---------- поиск ----------
-        /// <summary>Открыть все лампы: HID-интерфейс с VID/PID лампы и 65-байтными отчётами.</summary>
+        /// <summary>Пути HID всех подключённых ламп. Только перечисление: лампам ничего не отправляется.</summary>
+        public static List<string> DevicePaths() { return HidDevice.FindPaths(VendorId, ProductId); }
+
+        /// <summary>Открыть все лампы, кроме уже открытых (skipPaths): HID-интерфейс с VID/PID лампы и
+        /// 65-байтными отчётами. Если лампы есть, но не открылась ни одна — исключение с причиной.</summary>
+        public static List<LightBarDevice> OpenAll(ICollection<string> skipPaths)
+        {
+            return OpenAll(null, false, skipPaths);
+        }
+
         static List<LightBarDevice> OpenAll(string serial, bool firstOnly)
+        {
+            return OpenAll(serial, firstOnly, null);
+        }
+
+        static List<LightBarDevice> OpenAll(string serial, bool firstOnly, ICollection<string> skipPaths)
         {
             List<LightBarDevice> res = new List<LightBarDevice>();
             Exception lastError = null;
-            lock (Sync)
+            lock (EnumSync)
             {
                 foreach (string path in HidDevice.FindPaths(VendorId, ProductId))
                 {
+                    if (skipPaths != null && Contains(skipPaths, path)) continue;
                     HidDevice h = null;
                     try
                     {
@@ -130,6 +148,12 @@ namespace LightBar
             }
             if (res.Count == 0 && lastError != null) throw lastError;   // лампа есть, но открыть не вышло — показать причину
             return res;
+        }
+
+        static bool Contains(ICollection<string> paths, string path)
+        {
+            foreach (string p in paths) if (string.Equals(p, path, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
         }
 
         public static DeviceInfo[] Enumerate()
@@ -221,7 +245,7 @@ namespace LightBar
         // ---------- чтение ----------
         public LightState GetState()
         {
-            lock (Sync)
+            lock (sync)
             {
                 LightState s = new LightState();
                 byte[] w = Query(CmdGetLight, ZoneWhite);
@@ -235,7 +259,7 @@ namespace LightBar
 
         public bool IsOverPower()
         {
-            lock (Sync) return Query(CmdGetOverPower, 1)[2] != 0;
+            lock (sync) return Query(CmdGetOverPower, 1)[2] != 0;
         }
 
         // ---------- запись ----------
@@ -243,7 +267,7 @@ namespace LightBar
         {
             if (cold + warm > MaxWhiteSum)
                 throw new LightBarException(string.Format("Сумма каналов {0} больше лимита {1}", cold + warm, MaxWhiteSum));
-            lock (Sync) WriteWhite(cold, warm);
+            lock (sync) WriteWhite(cold, warm);
         }
 
         public void SetWhite(int brightness, int kelvin)
@@ -259,7 +283,7 @@ namespace LightBar
         /// </summary>
         public void SetRgb(RgbEffect effect, byte r, byte g, byte b)
         {
-            lock (Sync)
+            lock (sync)
             {
                 byte[] w = Query(CmdGetLight, ZoneWhite);
                 WriteWhite(w[10], w[11]);
@@ -283,7 +307,7 @@ namespace LightBar
         /// <summary>Белый, затем RGB — в правильном порядке.</summary>
         public void Apply(LightState s)
         {
-            lock (Sync)
+            lock (sync)
             {
                 if (s.Cold + s.Warm > MaxWhiteSum) throw new LightBarException("Сумма белых каналов больше лимита");
                 WriteWhite(s.Cold, s.Warm);
@@ -293,7 +317,7 @@ namespace LightBar
 
         public void TurnOff()
         {
-            lock (Sync)
+            lock (sync)
             {
                 WriteWhite(0, 0);
                 SendRgb(RgbEffect.Off, 0, 0, 0);
@@ -320,7 +344,7 @@ namespace LightBar
         /// <summary>Плавный переход из текущего состояния лампы в target.</summary>
         public void FadeTo(LightState target, int durationMs)
         {
-            lock (Sync) FadeTo(GetState(), target, durationMs);
+            lock (sync) FadeTo(GetState(), target, durationMs);
         }
 
         /// <summary>
@@ -330,42 +354,100 @@ namespace LightBar
         /// </summary>
         public void FadeTo(LightState from, LightState target, int durationMs)
         {
-            if (target.Cold + target.Warm > MaxWhiteSum) throw new LightBarException("Сумма белых каналов больше лимита");
-            lock (Sync)
+            Dictionary<LightBarDevice, Exception> failed = FadeAll(new[] { this }, new[] { from }, new[] { target }, durationMs);
+            foreach (Exception ex in failed.Values) throw ex;
+        }
+
+        /// <summary>
+        /// Плавный переход сразу на нескольких лампах: devs[i] из from[i] в to[i], шаги идут вместе.
+        /// Лампа, на которой случилась ошибка, выбывает, остальные доходят до конца. Возвращает
+        /// выбывшие лампы с причиной; пустой словарь — всё прошло.
+        /// </summary>
+        public static Dictionary<LightBarDevice, Exception> FadeAll(IList<LightBarDevice> devs, IList<LightState> from, IList<LightState> to, int durationMs)
+        {
+            foreach (LightState s in to)
+                if (s.Cold + s.Warm > MaxWhiteSum) throw new LightBarException("Сумма белых каналов больше лимита");
+            Dictionary<LightBarDevice, Exception> failed = new Dictionary<LightBarDevice, Exception>();
+            int n = devs.Count, locked = 0;
+            try
             {
-                if (durationMs <= 0 || from == null) { Apply(target); return; }
-
-                // цвет RGB на старте и в конце перехода (эффекты без цвета считаем чёрными)
-                byte r0 = 0, g0 = 0, b0 = 0, r1 = 0, g1 = 0, b1 = 0;
-                if (HasColor(from.Effect)) { r0 = from.R; g0 = from.G; b0 = from.B; }
-                if (HasColor(target.Effect)) { r1 = target.R; g1 = target.G; b1 = target.B; }
-                bool sameEffect = from.Effect == target.Effect && r0 == r1 && g0 == g1 && b0 == b1;
-                bool rgbAnimates = !sameEffect && (r0 + g0 + b0 + r1 + g1 + b1) > 0;
-
-                // анимированный эффект на старте «замораживаем» в статичный цвет, иначе он мешает переходу
-                if (!sameEffect && from.Effect != RgbEffect.Static && from.Effect != RgbEffect.Off)
+                for (; locked < n; locked++) System.Threading.Monitor.Enter(devs[locked].sync);
+                FadePlan[] plans = new FadePlan[n];
+                bool stepping = false;
+                for (int i = 0; i < n; i++)
                 {
-                    WriteWhite(from.Cold, from.Warm);
-                    SendRgb(RgbEffect.Static, r0, g0, b0);
+                    try { plans[i] = durationMs > 0 && from[i] != null ? devs[i].BeginFade(from[i], to[i]) : null; }
+                    catch (Exception ex) { failed[devs[i]] = ex; }
+                    stepping |= plans[i] != null;
                 }
 
-                System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                while (true)
+                if (stepping)
                 {
-                    double t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / durationMs);
-                    double e = t * t * (3 - 2 * t);   // smoothstep: мягкий старт и финиш
-                    byte c = Mix(from.Cold, target.Cold, e), w = Mix(from.Warm, target.Warm, e);
-                    if (c + w > MaxWhiteSum) w = (byte)(MaxWhiteSum - c);
-                    WriteWhite(c, w);
-                    if (rgbAnimates)
-                        Send(ZoneRgb, (byte)RgbEffect.Static, Mix(r0, r1, e), Mix(g0, g1, e), Mix(b0, b1, e));
-                    if (t >= 1.0) break;
-                    System.Threading.Thread.Sleep(StepMs);
+                    System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+                    while (true)
+                    {
+                        double t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / durationMs);
+                        double e = t * t * (3 - 2 * t);   // smoothstep: мягкий старт и финиш
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (plans[i] == null || failed.ContainsKey(devs[i])) continue;
+                            try { plans[i].Step(e); }
+                            catch (Exception ex) { failed[devs[i]] = ex; }
+                        }
+                        if (t >= 1.0) break;
+                        System.Threading.Thread.Sleep(StepMs);
+                    }
                 }
 
                 // финальное состояние точно, включая целевой эффект
-                Apply(target);
+                for (int i = 0; i < n; i++)
+                {
+                    if (failed.ContainsKey(devs[i])) continue;
+                    try { devs[i].Apply(to[i]); }
+                    catch (Exception ex) { failed[devs[i]] = ex; }
+                }
             }
+            finally
+            {
+                for (int i = locked - 1; i >= 0; i--) System.Threading.Monitor.Exit(devs[i].sync);
+            }
+            return failed;
+        }
+
+        /// <summary>Шаги перехода одной лампы (под её замком).</summary>
+        sealed class FadePlan
+        {
+            public LightBarDevice Dev;
+            public LightState From, To;
+            public byte R0, G0, B0, R1, G1, B1;
+            public bool RgbAnimates;
+
+            public void Step(double e)
+            {
+                byte c = Mix(From.Cold, To.Cold, e), w = Mix(From.Warm, To.Warm, e);
+                if (c + w > MaxWhiteSum) w = (byte)(MaxWhiteSum - c);
+                Dev.WriteWhite(c, w);
+                if (RgbAnimates)
+                    Dev.Send(ZoneRgb, (byte)RgbEffect.Static, Mix(R0, R1, e), Mix(G0, G1, e), Mix(B0, B1, e));
+            }
+        }
+
+        FadePlan BeginFade(LightState from, LightState target)
+        {
+            FadePlan p = new FadePlan { Dev = this, From = from, To = target };
+            // цвет RGB на старте и в конце перехода (эффекты без цвета считаем чёрными)
+            if (HasColor(from.Effect)) { p.R0 = from.R; p.G0 = from.G; p.B0 = from.B; }
+            if (HasColor(target.Effect)) { p.R1 = target.R; p.G1 = target.G; p.B1 = target.B; }
+            bool sameEffect = from.Effect == target.Effect && p.R0 == p.R1 && p.G0 == p.G1 && p.B0 == p.B1;
+            p.RgbAnimates = !sameEffect && (p.R0 + p.G0 + p.B0 + p.R1 + p.G1 + p.B1) > 0;
+
+            // анимированный эффект на старте «замораживаем» в статичный цвет, иначе он мешает переходу
+            if (!sameEffect && from.Effect != RgbEffect.Static && from.Effect != RgbEffect.Off)
+            {
+                WriteWhite(from.Cold, from.Warm);
+                SendRgb(RgbEffect.Static, p.R0, p.G0, p.B0);
+            }
+            return p;
         }
 
         public void FadeOut(int durationMs)
