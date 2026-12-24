@@ -185,6 +185,27 @@ Test-Case 'значения вне диапазона исправляются' 
     Assert-Equal 3000 $r.Settings.FadeMs 'FadeMs'
     Assert ($r.Settings.Presets.Count -gt 0) 'пустой список пресетов не заменён на пресеты по умолчанию'
 }
+Test-Case 'по умолчанию: автозапуск и гашение при выключении ПК включены' {
+    $r = Read-Settings (New-SettingsFile 'defaults' ('{"SettingsVersion": ' + $current + '}'))
+    Assert-Equal $true $r.Settings.StartWithWindows 'StartWithWindows'
+    Assert-Equal $true $r.Settings.OffOnShutdown 'OffOnShutdown'
+    Assert ($r.Json -match '"OffOnShutdown":\s*true' -and $r.Json -match '"ShutdownSaved":\s*\[') 'новые поля не дописаны в файл'
+}
+Test-Case 'свет до выключения ПК: сохраняется и читается, значения из файла ограничиваются' {
+    $json = '{"SettingsVersion": ' + $current + ', "ShutdownSaved": [' +
+        '{"Serial": "A1", "Cold": 110, "Warm": 68, "Effect": "Static", "R": 255, "G": 0, "B": 0}, ' +
+        '{"Serial": "B2", "Cold": 300, "Warm": 300, "Effect": "nonsense", "R": -5, "G": 999, "B": 7}, ' +
+        '{"Serial": "", "Cold": 1}, null]}'
+    $r = Read-Settings (New-SettingsFile 'shutdown' $json)
+    Assert-Equal 'A1,B2' (($r.Settings.ShutdownSaved | ForEach-Object Serial) -join ',') 'записи без серийного номера не убраны'
+    Assert-Equal 'white=110/68 rgb=Static 255,0,0' $r.Settings.ShutdownSaved[0].ToState().ToString() 'обычная запись'
+    $s = $r.Settings.ShutdownSaved[1].ToState()
+    Assert ($s.Cold + $s.Warm -le [LightBar.LightBarDevice]::MaxWhiteSum) "сумма белых $($s.Cold)+$($s.Warm) больше предела"
+    Assert-Equal 'white=89/89 rgb=Off 0,255,7' $s.ToString() 'запись со значениями вне диапазона'
+    $state = New-Object LightBar.LightState
+    $state.Cold = 15; $state.Warm = 56; $state.Effect = [LightBar.RgbEffect]::Breath; $state.G = 128
+    Assert-Equal $state.ToString() (New-Object LightBar.SavedLight 'C3', $state).ToState().ToString() 'туда и обратно'
+}
 
 # ---------------------------------------------------------------- ключи API
 Write-Host 'Ключи API'

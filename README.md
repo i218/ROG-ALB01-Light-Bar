@@ -6,8 +6,9 @@ Control the **ROG Aura Monitor Light Bar** (ALB01, USB `0B05:1AC8`) without Disp
 - a tray icon (optional);
 - smooth fade on power on, power off and preset changes;
 - the lamp turns off when the PC is locked or goes to sleep, and turns back on afterwards (can be disabled in settings);
+- the lamp turns off when Windows starts shutting down or restarting, and its light comes back on the next start (can be disabled);
 - several lamps at once: all together, or one chosen in the window, tray, API or command line;
-- starts with Windows;
+- starts with Windows (on by default, can be disabled);
 - command line: `lightbar.ps1`;
 - a local HTTP API protected by access keys.
 

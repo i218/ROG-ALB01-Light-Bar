@@ -39,6 +39,7 @@
 |---|---|
 | UI (STA) | Окно, трей, таймеры (`whiteTimer` 60 мс, `reconnectTimer` 2 с, `sessionTimer` 1 с: сеанс и раз в 3 с список ламп), все вызовы `LampController`. |
 | `SystemEvents` | Блокировка и сон. Передаёт событие в UI: `BeginInvoke`, а для `Suspend` синхронный `Invoke`, чтобы лампа успела погаснуть до сна. |
+| UI, `MainForm.WndProc` | Завершение работы: `WM_QUERYENDSESSION` (и `WM_ENDSESSION` при принудительном выключении) приходит прямо в поток окна, даже скрытого в трее. Лампы гасятся до ответа Windows, свет пишется в `settings.json` ещё до перехода. `WM_ENDSESSION` с `FALSE` (выключение отменили) возвращает свет. Выход из учётной записи (`ENDSESSION_LOGOFF`) пропускается. |
 | `LightBar API` | Принимает TCP-соединения. |
 | ThreadPool | Один запрос на поток: читает запрос, проверяет ключ, вызывает `Invoke` в UI, пишет ответ. |
 | Показ окна | Ждёт `EventWaitHandle` `Local\LightBarControl.Show` от второго экземпляра и показывает окно. |

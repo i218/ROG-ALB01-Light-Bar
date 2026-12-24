@@ -45,6 +45,39 @@ namespace LightBar
         }
     }
 
+    /// <summary>Свет лампы, погашенной при завершении работы Windows: его возвращают при следующем запуске.</summary>
+    public class SavedLight
+    {
+        public string Serial;
+        public int Cold, Warm;
+        public string Effect;   // имя RgbEffect
+        public int R, G, B;
+
+        public SavedLight() { }
+        public SavedLight(string serial, LightState s)
+        {
+            Serial = serial; Cold = s.Cold; Warm = s.Warm; Effect = s.Effect.ToString(); R = s.R; G = s.G; B = s.B;
+        }
+
+        static byte ToByte(int v) { return (byte)Math.Max(0, Math.Min(255, v)); }
+
+        /// <summary>Состояние для лампы. Значения из файла ограничиваются: каналы 0–255, сумма белых
+        /// не больше предела мощности (при превышении оба канала уменьшаются в одной пропорции).</summary>
+        public LightState ToState()
+        {
+            RgbEffect fx;
+            if (!Enum.TryParse(Effect, true, out fx)) fx = RgbEffect.Off;
+            int c = Math.Max(0, Cold), w = Math.Max(0, Warm);
+            if (c + w > LightBarDevice.MaxWhiteSum)
+            {
+                int sum = c + w;
+                c = c * LightBarDevice.MaxWhiteSum / sum;
+                w = w * LightBarDevice.MaxWhiteSum / sum;
+            }
+            return new LightState { Cold = ToByte(c), Warm = ToByte(w), Effect = fx, R = ToByte(R), G = ToByte(G), B = ToByte(B) };
+        }
+    }
+
     public class AppSettings
     {
         // Версия формата settings.json. Новое поле с умолчанием версии не требует: при загрузке
@@ -54,9 +87,10 @@ namespace LightBar
 
         public int SettingsVersion = CurrentVersion;
         public bool TrayEnabled = true;
-        public bool StartWithWindows = false;
+        public bool StartWithWindows = true;
         public bool OffOnLock = true;
         public bool OffOnSleep = true;
+        public bool OffOnShutdown = true;   // гасить при завершении работы и перезагрузке Windows
         public bool FadeEnabled = true;   // плавное включение/выключение
         public int FadeMs = 350;
         public bool ApiEnabled = false;   // локальный HTTP API на 127.0.0.1
@@ -65,6 +99,8 @@ namespace LightBar
         // какими лампами управлять: "" — всеми подключёнными сразу, иначе серийный номер одной лампы
         public string Lamp = "";
         public List<PresetData> Presets = new List<PresetData>();
+        // свет ламп, погашенных при последнем завершении работы; пусто — возвращать нечего
+        public List<SavedLight> ShutdownSaved = new List<SavedLight>();
 
         // не public — в JSON не попадают
         string filePath = DefaultPath;
@@ -197,6 +233,8 @@ namespace LightBar
             if (ApiPort < 1024 || ApiPort > 65535) ApiPort = 47370;
             FadeMs = Math.Max(50, Math.Min(3000, FadeMs));
             Lamp = (Lamp ?? "").Trim();
+            if (ShutdownSaved == null) ShutdownSaved = new List<SavedLight>();
+            ShutdownSaved.RemoveAll(delegate(SavedLight l) { return l == null || string.IsNullOrEmpty(l.Serial); });
         }
 
         /// <summary>Запись через временный файл: при сбое посреди записи старый settings.json остаётся целым.</summary>
@@ -704,6 +742,7 @@ namespace LightBar
                     autoSaved.Clear();
                     if (mine.Count > 0) { pendingRestore = mine; restoreAttempts = 0; TryRestore(); }
                 }
+                RestoreAfterShutdown();   // копия запустилась в чужом сеансе и ещё не вернула свет после выключения
                 Raise();
             }
         }
@@ -760,8 +799,74 @@ namespace LightBar
             }
             if (pendingRestore.Count == 0) UpdateStatus();
             else if (++restoreAttempts < 15) reconnectTimer.Start();
-            else { pendingRestore.Clear(); Status = "Не удалось восстановить свет после сна/блокировки"; }
+            else { pendingRestore.Clear(); Status = "Не удалось вернуть свет: лампа не появилась за 30 секунд"; }
             Raise();
+        }
+
+        // ---------- завершение работы Windows ----------
+        // Лампа питается от USB, и при выключенном ErP USB остаётся под напряжением: без этого лампа
+        // светила бы всю ночь после выключения компьютера.
+        bool shutdownOff;
+        const int ShutdownFadeMax = 500;   // Windows ждёт ответа программ несколько секунд — укладываемся в доли
+
+        /// <summary>Windows начинает завершение работы или перезагрузку: погасить все лампы, а их свет
+        /// записать в настройки, чтобы вернуть при следующем запуске программы. Свет записывается до
+        /// перехода: если Windows закроет программу посреди него, вернуть всё равно будет что.</summary>
+        public void OnShutdownStarting()
+        {
+            if (!settings.OffOnShutdown || inactive || shutdownOff) return;
+            shutdownOff = true;
+            lockTimer.Stop();
+            reconnectTimer.Stop();
+            pendingRestore.Clear();
+            if (devs.Count == 0) OpenNew();
+            Dictionary<string, LightState> cur = ReadStates(new List<LightBarDevice>(devs));
+            Dictionary<string, LightState> lit = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+            List<SavedLight> saved = new List<SavedLight>();
+            foreach (KeyValuePair<string, LightState> kv in cur)
+            {
+                LightState before;
+                // погашенные блокировкой или сном: вернуть их свет до этого
+                if (autoOff && autoSaved.TryGetValue(kv.Key, out before) && before != null && !before.IsDark)
+                    saved.Add(new SavedLight(kv.Key, before));
+                else if (!kv.Value.IsDark)
+                    saved.Add(new SavedLight(kv.Key, kv.Value));
+                if (!kv.Value.IsDark) lit[kv.Key] = kv.Value;
+            }
+            settings.ShutdownSaved = saved;
+            settings.Save();
+            FadeEach(lit, Same(lit, Dark()), Math.Min(Fade, ShutdownFadeMax));
+            Status = "Лампа погашена: Windows завершает работу";
+            Raise();
+        }
+
+        /// <summary>Завершение работы отменили (другая программа не дала или пользователь передумал):
+        /// вернуть свет сразу.</summary>
+        public void OnShutdownCancelled()
+        {
+            if (!shutdownOff) return;
+            shutdownOff = false;
+            RestoreAfterShutdown();
+        }
+
+        /// <summary>Вернуть свет ламп, погашенных при прошлом завершении работы. Зовётся при запуске
+        /// программы. Лампы, которые ещё не появились, ждём до ~30 секунд, как после сна.</summary>
+        public void RestoreAfterShutdown()
+        {
+            if (inactive || settings.ShutdownSaved.Count == 0) return;   // чужой сеанс: вернём, когда станет нашим
+            Dictionary<string, LightState> want = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
+            foreach (SavedLight l in settings.ShutdownSaved) want[l.Serial] = l.ToState();
+            settings.ShutdownSaved = new List<SavedLight>();
+            settings.Save();
+            if (autoOff)
+            {
+                // компьютер заблокирован: свет вернётся вместе с остальным после разблокировки
+                foreach (KeyValuePair<string, LightState> kv in want) autoSaved[kv.Key] = kv.Value;
+                return;
+            }
+            foreach (KeyValuePair<string, LightState> kv in want) pendingRestore[kv.Key] = kv.Value;
+            restoreAttempts = 0;
+            TryRestore();
         }
     }
 
@@ -818,7 +923,7 @@ namespace LightBar
         string lampListKey;
         Button btnColor, btnPower;
         Panel pnlSwatch;
-        CheckBox chkTray, chkAutostart, chkOffLock, chkOffSleep, chkFade, chkApi;
+        CheckBox chkTray, chkAutostart, chkOffLock, chkOffSleep, chkOffShutdown, chkFade, chkApi;
         NumericUpDown numFade, numPort;
         Label lblApi;
         readonly ApiServer api;
@@ -906,19 +1011,20 @@ namespace LightBar
             btnDel.Click += delegate { DeletePreset(); };
             cmbPreset.DoubleClick += delegate { ApplySelectedPreset(); };
 
-            GroupBox gSet = Group("Настройки", ref y, 142);
+            GroupBox gSet = Group("Настройки", ref y, 164);
             chkTray = Check(gSet, "Иконка в трее (крестик сворачивает в трей)", 22, settings.TrayEnabled);
             chkAutostart = Check(gSet, "Запускать вместе с Windows", 44, settings.StartWithWindows);
             chkOffLock = Check(gSet, "Гасить лампу при блокировке ПК", 66, settings.OffOnLock);
             chkOffSleep = Check(gSet, "Гасить лампу при сне ПК", 88, settings.OffOnSleep);
-            chkFade = Check(gSet, "Плавное включение и выключение, мс:", 110, settings.FadeEnabled);
+            chkOffShutdown = Check(gSet, "Гасить лампу при выключении и перезагрузке ПК", 110, settings.OffOnShutdown);
+            chkFade = Check(gSet, "Плавное включение и выключение, мс:", 132, settings.FadeEnabled);
             chkFade.Width = 250;
-            numFade = new NumericUpDown { Left = 266, Top = 110, Width = 70, Minimum = 50, Maximum = 3000, Increment = 50,
+            numFade = new NumericUpDown { Left = 266, Top = 132, Width = 70, Minimum = 50, Maximum = 3000, Increment = 50,
                                           Value = Math.Max(50, Math.Min(3000, settings.FadeMs)), Enabled = settings.FadeEnabled };
             gSet.Controls.Add(numFade);
             EventHandler onSet = delegate { OnSettingsUi(); };
             chkTray.CheckedChanged += onSet; chkAutostart.CheckedChanged += onSet;
-            chkOffLock.CheckedChanged += onSet; chkOffSleep.CheckedChanged += onSet;
+            chkOffLock.CheckedChanged += onSet; chkOffSleep.CheckedChanged += onSet; chkOffShutdown.CheckedChanged += onSet;
             chkFade.CheckedChanged += onSet; numFade.ValueChanged += onSet;
 
             GroupBox gApi = Group("API", ref y, 78);
@@ -1027,6 +1133,7 @@ namespace LightBar
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add(new ToolStripMenuItem("Гасить при блокировке", null, delegate { chkOffLock.Checked = !chkOffLock.Checked; }) { Checked = settings.OffOnLock });
             trayMenu.Items.Add(new ToolStripMenuItem("Гасить при сне", null, delegate { chkOffSleep.Checked = !chkOffSleep.Checked; }) { Checked = settings.OffOnSleep });
+            trayMenu.Items.Add(new ToolStripMenuItem("Гасить при выключении ПК", null, delegate { chkOffShutdown.Checked = !chkOffShutdown.Checked; }) { Checked = settings.OffOnShutdown });
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add(new ToolStripMenuItem("Выход", null, delegate { ExitApp(); }));
         }
@@ -1050,6 +1157,7 @@ namespace LightBar
             {
                 if (settings.StartWithWindows) Autostart.Apply(true);   // обновить путь, если exe переместили
                 lamp.Connect();
+                lamp.RestoreAfterShutdown();   // свет, погашенный при прошлом выключении ПК
                 UpdateApi();
                 if (startHidden && !settings.TrayEnabled) WindowState = FormWindowState.Minimized;
             });
@@ -1097,6 +1205,29 @@ namespace LightBar
         }
 
         // ---------------- системные события ----------------
+        const int WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
+        const long ENDSESSION_LOGOFF = 0x80000000;
+
+        /// <summary>Завершение работы и перезагрузка. WM_QUERYENDSESSION приходит всем окнам верхнего
+        /// уровня, и скрытому окну программы в трее тоже, в его потоке, поэтому лампы гасятся прямо
+        /// здесь, до ответа Windows. Принудительное завершение (shutdown /f) WM_QUERYENDSESSION не шлёт,
+        /// тогда гасим по WM_ENDSESSION. Выход из учётной записи (ENDSESSION_LOGOFF) лампу не гасит.</summary>
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_QUERYENDSESSION || m.Msg == WM_ENDSESSION)
+            {
+                bool logoff = (m.LParam.ToInt64() & ENDSESSION_LOGOFF) != 0;
+                bool ending = m.Msg == WM_QUERYENDSESSION || m.WParam != IntPtr.Zero;
+                try
+                {
+                    if (!ending) lamp.OnShutdownCancelled();
+                    else if (!logoff) lamp.OnShutdownStarting();
+                }
+                catch { }   // завершению работы мешать нельзя ни при какой ошибке
+            }
+            base.WndProc(ref m);
+        }
+
         void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
         {
             if (e.Reason == SessionSwitchReason.SessionLock) BeginInvoke((MethodInvoker)lamp.OnSessionLock);
@@ -1302,6 +1433,7 @@ namespace LightBar
             settings.StartWithWindows = chkAutostart.Checked;
             settings.OffOnLock = chkOffLock.Checked;
             settings.OffOnSleep = chkOffSleep.Checked;
+            settings.OffOnShutdown = chkOffShutdown.Checked;
             settings.FadeEnabled = chkFade.Checked;
             settings.FadeMs = (int)numFade.Value;
             numFade.Enabled = chkFade.Checked;
