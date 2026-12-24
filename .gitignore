@@ -6,3 +6,9 @@
 settings.json
 # копии настроек: повреждённые, до миграции, временный файл записи
 settings.json.*
+
+# релизные архивы (releases/build.ps1) — публикуются через GitHub Releases
+releases/LightBar-*.zip
+releases/LightBar-*.sha256
+releases/.staging-*/
+__pycache__/

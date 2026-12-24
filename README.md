@@ -40,3 +40,8 @@ The documentation is in Russian. Start with the [table of contents](docs/README.
 | [Command line](docs/cli.md) | `lightbar.ps1` |
 | [Lamp and protocol](docs/device.md) | USB HID protocol, white formula, RGB quirks, measurements |
 | [Code structure and build](docs/architecture.md) | files, layers, threads, build, C# 5 limitations |
+| [Checks and releases](releases/README.md) | `tools/test.ps1`, GitHub Actions, release packages and rules |
+
+## Checks and releases
+
+`.\tools\test.ps1` runs the offline checks. They need no lamp and cover the build, scripts, the white formula, settings migration, API keys and docs. GitHub Actions runs the same checks on every push. Pushing a `vX.Y.Z` tag that matches `VERSION` builds `LightBar-X.Y.Z-win.zip` and publishes it in Releases.

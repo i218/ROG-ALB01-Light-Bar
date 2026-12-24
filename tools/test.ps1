@@ -1,0 +1,229 @@
+﻿<#
+.SYNOPSIS
+  Проверки LightBar без лампы. Их запускают workflow «Checks» и releases\build.ps1 перед упаковкой.
+
+.DESCRIPTION
+  1. Сборка LightBar.exe во временную папку; версия exe должна совпасть с файлом VERSION.
+  2. Все *.ps1 проекта: синтаксис и UTF-8 BOM у файлов с не-ASCII символами
+     (без BOM Windows PowerShell 5.1 читает их в кодировке ANSI и ломает кириллицу).
+  3. Формула белого света: таблица из docs/device.md, ограничение входных значений, предел мощности.
+  4. Загрузка settings.json: нет файла, старый формат, недостающее поле, полный файл, повреждённый,
+     пустой, от более новой версии, значения вне диапазона.
+  5. Ключи API: формат, префикс, хэш, сравнение.
+  6. Документация: навигация в docs/ актуальна, вики собирается без ссылок на .md.
+
+  Лампа и сеть не нужны. Если хоть одна проверка не прошла, скрипт завершается ошибкой.
+
+.EXAMPLE
+  .\tools\test.ps1
+#>
+[CmdletBinding()]
+param([switch]$KeepTemp)
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path $PSScriptRoot -Parent
+$Work = Join-Path ([IO.Path]::GetTempPath()) ('LightBar-test-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory $Work | Out-Null
+$Utf8 = New-Object Text.UTF8Encoding $false
+$script:Passed = 0
+$script:Failed = 0
+
+function Test-Case([string]$Name, [scriptblock]$Body) {
+    try { & $Body | Out-Null; $script:Passed++; Write-Host "  ok    $Name" }
+    catch { $script:Failed++; Write-Host "  FAIL  $Name`n        $($_.Exception.Message)" -ForegroundColor Red }
+}
+function Assert([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+function Assert-Equal($Expected, $Actual, [string]$What) {
+    if ("$Expected" -cne "$Actual") { throw "$What`: ожидалось '$Expected', получено '$Actual'" }
+}
+
+# ---------------------------------------------------------------- сборка
+Write-Host 'Сборка'
+$exe = Join-Path $Work 'LightBar.exe'
+& (Join-Path $Root 'build.ps1') -Out $exe | ForEach-Object { Write-Host "  $_" }
+$version = ([IO.File]::ReadAllText((Join-Path $Root 'VERSION'))).Trim()
+# Загружаем из байтов, чтобы exe не оставался заблокированным и временную папку можно было удалить.
+$asm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
+Test-Case "версия exe совпадает с VERSION ($version)" { Assert-Equal "$version.0" $asm.GetName().Version 'AssemblyVersion' }
+
+# ---------------------------------------------------------------- скрипты
+Write-Host 'Скрипты PowerShell'
+$scripts = @(& git -C $Root ls-files --cached --others --exclude-standard -- '*.ps1')
+Assert ($LASTEXITCODE -eq 0 -and $scripts.Count -gt 0) 'git ls-files не вернул ни одного .ps1'
+foreach ($rel in $scripts) {
+    Test-Case "синтаксис и кодировка: $rel" {
+        $path = Join-Path $Root $rel
+        $tokens = $null; $errors = $null
+        [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors) | Out-Null
+        Assert ($errors.Count -eq 0) (($errors | ForEach-Object { "строка $($_.Extent.StartLineNumber): $($_.Message)" }) -join '; ')
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+        $ascii = @($bytes | Where-Object { $_ -gt 127 }).Count -eq 0
+        Assert ($bom -or $ascii) 'есть не-ASCII символы, но нет UTF-8 BOM'
+    }
+}
+
+# ---------------------------------------------------------------- белый свет
+Write-Host 'Формула белого света'
+function Get-Channels([int]$Brightness, [int]$Kelvin) {
+    $c = [byte]0; $w = [byte]0
+    [LightBar.LightBarDevice]::WhiteToChannels($Brightness, $Kelvin, [ref]$c, [ref]$w)
+    "$c/$w"
+}
+# Таблица из docs/device.md: яркость, температура → холодный/тёплый канал.
+foreach ($row in @(@(100, 6500, '178/0'), @(100, 5050, '110/68'), @(100, 2700, '0/178'), @(40, 3500, '15/56'),
+        @(30, 4000, '18/35'), @(20, 5000, '21/14'), @(10, 2700, '0/17'))) {
+    Test-Case "$($row[0]) % и $($row[1]) K → $($row[2])" { Assert-Equal $row[2] (Get-Channels $row[0] $row[1]) 'холодный/тёплый' }
+}
+Test-Case 'значения вне диапазона ограничиваются' {
+    Assert-Equal '178/0' (Get-Channels 150 9000) '150 % и 9000 K'
+    Assert-Equal '0/178' (Get-Channels 100 1000) '100 % и 1000 K'
+    Assert-Equal '0/0' (Get-Channels -5 5000) '-5 %'
+}
+Test-Case 'сумма каналов не больше 178 на всём диапазоне' {
+    $limit = [LightBar.LightBarDevice]::MaxWhiteSum
+    for ($br = 0; $br -le 100; $br++) {
+        for ($k = 2700; $k -le 6500; $k += 50) {
+            $c = [byte]0; $w = [byte]0
+            [LightBar.LightBarDevice]::WhiteToChannels($br, $k, [ref]$c, [ref]$w)
+            if ($c + $w -gt $limit) { throw "$br % и $k K → $c + $w > $limit" }
+        }
+    }
+}
+Test-Case 'обратный пересчёт каналов в яркость и температуру' {
+    $b = 0; $k = 0
+    [LightBar.LightBarDevice]::ChannelsToWhite(178, 0, [ref]$b, [ref]$k); Assert-Equal '100/6500' "$b/$k" '178/0'
+    [LightBar.LightBarDevice]::ChannelsToWhite(0, 178, [ref]$b, [ref]$k); Assert-Equal '100/2700' "$b/$k" '0/178'
+    [LightBar.LightBarDevice]::ChannelsToWhite(0, 0, [ref]$b, [ref]$k);   Assert-Equal '0' "$b" '0/0'
+}
+
+# ---------------------------------------------------------------- настройки
+Write-Host 'Файл настроек'
+$cases = Join-Path $Work 'settings'
+$current = [LightBar.AppSettings]::CurrentVersion
+function New-SettingsFile([string]$Name, $Content) {
+    $dir = Join-Path $cases $Name
+    New-Item -ItemType Directory $dir -Force | Out-Null
+    $path = Join-Path $dir 'settings.json'
+    if ($null -ne $Content) { [IO.File]::WriteAllText($path, $Content, $Utf8) }
+    $path
+}
+function Read-Settings([string]$Path) {
+    $warning = $null
+    $s = [LightBar.AppSettings]::Load($Path, [ref]$warning)
+    $json = if (Test-Path $Path) { [IO.File]::ReadAllText($Path) } else { $null }
+    New-Object psobject -Property @{ Settings = $s; Warning = $warning; Json = $json
+        Files = @(Get-ChildItem (Split-Path $Path) | ForEach-Object Name | Sort-Object) }
+}
+function Get-FileVersion([string]$Json) { [regex]::Match($Json, '"SettingsVersion":\s*(\d+)').Groups[1].Value }
+
+$fresh = $null
+Test-Case 'нет файла → создаётся с текущей версией и пресетами' {
+    $r = Read-Settings (New-SettingsFile 'new' $null)
+    Assert ($null -eq $r.Warning) "предупреждение: $($r.Warning)"
+    Assert-Equal $current (Get-FileVersion $r.Json) 'SettingsVersion в файле'
+    Assert ($r.Settings.Presets.Count -gt 0) 'нет пресетов по умолчанию'
+    Assert-Equal 'settings.json' ($r.Files -join ',') 'файлы'
+    $script:fresh = $r.Json
+}
+Test-Case 'старый формат без версии → поля дописаны, копия .v0.bak, пресеты сохранены' {
+    $old = '{"TrayEnabled": false, "Presets": [{"Name": "Тест", "Brightness": 40, "Kelvin": 3500, "Effect": "Static", "R": 0, "G": 0, "B": 0}]}'
+    $path = New-SettingsFile 'old' $old
+    $r = Read-Settings $path
+    Assert ($null -eq $r.Warning) "предупреждение: $($r.Warning)"
+    Assert-Equal $current (Get-FileVersion $r.Json) 'SettingsVersion в файле'
+    Assert ($r.Json -match '"FadeMs"' -and $r.Json -match '"ApiPort"') 'новые поля не дописаны в файл'
+    Assert-Equal $false $r.Settings.TrayEnabled 'TrayEnabled'
+    Assert-Equal 'Тест' (($r.Settings.Presets | ForEach-Object Name) -join ',') 'пресеты'
+    Assert-Equal 'settings.json,settings.json.v0.bak' ($r.Files -join ',') 'файлы'
+    Assert-Equal $old ([IO.File]::ReadAllText("$path.v0.bak")) 'содержимое .v0.bak'
+}
+Test-Case 'текущая версия без одного поля → поле дописано, без копии' {
+    $r = Read-Settings (New-SettingsFile 'missing' ($script:fresh -replace '(?m)^\s*"ApiPort":[^\r\n]*\r?\n', ''))
+    Assert ($r.Json -match '"ApiPort":\s*47370') 'ApiPort не дописан'
+    Assert-Equal 'settings.json' ($r.Files -join ',') 'файлы'
+}
+Test-Case 'полный файл текущей версии не перезаписывается' {
+    $path = New-SettingsFile 'full' $script:fresh
+    $stamp = (Get-Date).AddHours(-1)
+    (Get-Item $path).LastWriteTime = $stamp
+    $r = Read-Settings $path
+    Assert-Equal $stamp (Get-Item $path).LastWriteTime 'время изменения'
+    Assert-Equal $script:fresh $r.Json 'содержимое'
+}
+foreach ($bad in @(@('broken', '{"Serial": "SECRET-SERIAL-123", "TrayEnabled": tru'), @('empty', ''), @('array', '[1, 2]'))) {
+    Test-Case "нечитаемый файл ($($bad[0])) → отложен как .broken, запуск с настройками по умолчанию" {
+        $path = New-SettingsFile $bad[0] $bad[1]
+        $r = Read-Settings $path
+        Assert ($null -ne $r.Warning) 'нет предупреждения'
+        Assert ($r.Warning -notmatch 'SECRET') 'в предупреждение попал кусок файла'
+        $broken = @($r.Files | Where-Object { $_ -like 'settings.json.broken-*' })
+        Assert-Equal 1 $broken.Count 'копий .broken'
+        Assert-Equal $bad[1] ([IO.File]::ReadAllText((Join-Path (Split-Path $path) $broken[0]))) 'содержимое .broken'
+        Assert-Equal $current (Get-FileVersion $r.Json) 'SettingsVersion нового файла'
+    }
+}
+Test-Case 'файл от более новой версии → предупреждение и копия .v99.bak' {
+    $r = Read-Settings (New-SettingsFile 'newer' '{"SettingsVersion": 99, "FutureThing": true, "FadeMs": 500}')
+    Assert ($r.Warning -match '99') "предупреждение: $($r.Warning)"
+    Assert ($r.Files -contains 'settings.json.v99.bak') "файлы: $($r.Files -join ', ')"
+    Assert-Equal 500 $r.Settings.FadeMs 'FadeMs'
+    Assert-Equal $current (Get-FileVersion $r.Json) 'SettingsVersion в файле'
+}
+Test-Case 'значения вне диапазона исправляются' {
+    $r = Read-Settings (New-SettingsFile 'range' ('{"SettingsVersion": ' + $current + ', "ApiPort": 80, "FadeMs": 99999, "Presets": []}'))
+    Assert-Equal 47370 $r.Settings.ApiPort 'ApiPort'
+    Assert-Equal 3000 $r.Settings.FadeMs 'FadeMs'
+    Assert ($r.Settings.Presets.Count -gt 0) 'пустой список пресетов не заменён на пресеты по умолчанию'
+}
+
+# ---------------------------------------------------------------- ключи API
+Write-Host 'Ключи API'
+Test-Case 'ключ: lb_ и 32 символа base64url, префикс 9 символов, хэш SHA-256' {
+    $hash = $null; $prefix = $null
+    $key = [LightBar.ApiKeys]::Generate([ref]$hash, [ref]$prefix)
+    Assert ($key -cmatch '^lb_[A-Za-z0-9_-]{32}$') "ключ не того формата (длина $($key.Length))"
+    Assert-Equal $key.Substring(0, 9) $prefix 'префикс'
+    Assert ($hash -cmatch '^[0-9a-f]{64}$') 'хэш не hex SHA-256'
+    Assert-Equal $hash ([LightBar.ApiKeys]::Hash($key)) 'хэш ключа'
+    $h2 = $null; $p2 = $null
+    Assert ($key -cne [LightBar.ApiKeys]::Generate([ref]$h2, [ref]$p2)) 'два ключа совпали'
+}
+Test-Case 'сравнение ключей' {
+    Assert ([LightBar.ApiKeys]::FixedEquals('abc', 'abc')) 'равные строки'
+    Assert (-not [LightBar.ApiKeys]::FixedEquals('abc', 'abd')) 'разные строки'
+    Assert (-not [LightBar.ApiKeys]::FixedEquals('abc', 'abcd')) 'разная длина'
+    Assert (-not [LightBar.ApiKeys]::FixedEquals($null, 'abc')) 'null'
+}
+
+# ---------------------------------------------------------------- документация
+Write-Host 'Документация'
+Test-Case 'навигация в docs/ актуальна (tools\wiki.ps1 nav ничего не меняет)' {
+    $copy = Join-Path $Work 'nav'
+    New-Item -ItemType Directory (Join-Path $copy 'tools') -Force | Out-Null
+    Copy-Item (Join-Path $Root 'tools\wiki.ps1') (Join-Path $copy 'tools')
+    Copy-Item (Join-Path $Root 'docs') $copy -Recurse
+    & (Join-Path $copy 'tools\wiki.ps1') nav | Out-Null
+    $changed = @(Get-ChildItem (Join-Path $copy 'docs') -Filter *.md | Where-Object {
+        ([IO.File]::ReadAllText($_.FullName) -replace "`r", '') -cne ([IO.File]::ReadAllText((Join-Path $Root "docs\$($_.Name)")) -replace "`r", '')
+    } | ForEach-Object Name)
+    Assert ($changed.Count -eq 0) ('устарела навигация в ' + ($changed -join ', ') + '; запустите .\tools\wiki.ps1 nav')
+}
+Test-Case 'вики собирается: все страницы, без ссылок на .md и блоков навигации' {
+    $out = Join-Path $Work 'wiki'
+    & (Join-Path $Root 'tools\wiki.ps1') build -Out $out 3>$null | Out-Null
+    $pages = @(Get-ChildItem $out -Filter *.md)
+    $docs = @(Get-ChildItem (Join-Path $Root 'docs') -Filter *.md)
+    Assert-Equal ($docs.Count + 2) $pages.Count 'страниц (docs/ + _Sidebar + _Footer)'
+    foreach ($page in $pages) {
+        $text = [IO.File]::ReadAllText($page.FullName)
+        Assert ($text -notmatch '\]\((?!https?:)[^)\s]*\.md(#[^)]*)?\)') "$($page.Name): осталась ссылка на .md"
+        # блок — только метка на отдельной строке, как в wiki.ps1; в тексте страниц она может упоминаться
+        Assert ($text -notmatch '(?m)^<!-- /?nav -->[ \t]*\r?$') "$($page.Name): остался блок навигации"
+    }
+}
+
+# ---------------------------------------------------------------- итог
+if (-not $KeepTemp) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
+Write-Host ''
+Write-Host "Пройдено: $script:Passed, не пройдено: $script:Failed"
+if ($script:Failed) { throw "Не пройдено проверок: $script:Failed" }

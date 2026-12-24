@@ -1,0 +1,103 @@
+name: Publish release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag, e.g. v0.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    if: ${{ !github.event.deleted }}
+    uses: ./.github/workflows/checks.yml
+
+  build:
+    needs: checks
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Validate tag
+        id: tag
+        env:
+          REQUESTED_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ($env:REQUESTED_TAG -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Expected stable version tag vMAJOR.MINOR.PATCH' }
+          "tag=$($env:REQUESTED_TAG)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+      - name: Checkout the tagged source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+      - name: Check and package
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          ./releases/build.ps1 -Tag $env:RELEASE_TAG
+      - name: Save verified package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-package
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            releases/LightBar-*.zip
+            releases/LightBar-*.sha256
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # One publisher at a time, so "latest" and retention never race between tags.
+    concurrency:
+      group: lightbar-publish
+      cancel-in-progress: false
+    steps:
+      - name: Check out the tagged source with main history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ needs.build.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download verified package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-package
+          path: package
+      - name: Verify checksums and archive layout
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/github_release.py --tag "$RELEASE_TAG" --assets package
+          version="${RELEASE_TAG#v}"
+          unzip -q "package/LightBar-${version}-win.zip" -d smoke
+          for required in LightBar.exe lightbar.ps1 src/LightBarCore.cs src/LightBarHid.cs README.md docs/README.md release.json; do
+            test -f "smoke/LightBar-${version}-win/${required}" || { echo "missing: ${required}"; exit 1; }
+          done
+          grep -Eq "\"tag\": *\"${RELEASE_TAG}\"" "smoke/LightBar-${version}-win/release.json"
+      - name: Publish one verified release and retire old ones
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_BRANCH: main
+        run: python3 tools/github_release.py --tag "$RELEASE_TAG" --assets package --publish --prune

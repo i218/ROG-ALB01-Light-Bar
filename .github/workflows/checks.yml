@@ -1,0 +1,53 @@
+name: Checks
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['**/*.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**/*.md', 'docs/**']
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the older, still running checks:
+# the newest commit already contains everything the older one had.
+# Tags are never cancelled, so the checks that gate a release always finish.
+# When called from "Publish release", github.workflow is the caller's name, so this group
+# never collides with direct Checks runs or with the caller's own concurrency group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        # Windows PowerShell 5.1 and csc from .NET Framework 4: the same tools LightBar is built with locally.
+        shell: powershell
+    steps:
+      - name: Check out the requested commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build, script, white formula, settings, API key and docs checks
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          ./tools/test.ps1
+
+  release-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the requested commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test release publishing and retention rules
+        run: python3 -m unittest discover -s tests/release -v
