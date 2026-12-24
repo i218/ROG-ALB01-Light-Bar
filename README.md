@@ -1,27 +1,27 @@
 # LightBar
 
-Управление лампой **ROG Aura Monitor Light Bar** (ALB01, USB `0B05:1AC8`) без DisplayWidget Center и Armoury Crate.
+Control the **ROG Aura Monitor Light Bar** (ALB01, USB `0B05:1AC8`) without DisplayWidget Center or Armoury Crate.
 
-- окно с яркостью, температурой, RGB-эффектами и пресетами;
-- иконка в трее (можно отключить);
-- плавное включение, выключение и смена пресетов;
-- лампа гаснет при блокировке и сне компьютера и загорается обратно (отключается в настройках);
-- автозапуск вместе с Windows;
-- командная строка `lightbar.ps1`;
-- локальный HTTP API с ключами доступа.
+- a window with brightness, colour temperature, RGB effects and presets;
+- a tray icon (optional);
+- smooth fade on power on, power off and preset changes;
+- the lamp turns off when the PC is locked or goes to sleep, and turns back on afterwards (can be disabled in settings);
+- starts with Windows;
+- command line: `lightbar.ps1`;
+- a local HTTP API protected by access keys.
 
-## Быстрый старт
+## Quick start
 
 ```powershell
-.\build.ps1        # собрать LightBar.exe; нужен только .NET Framework 4, он есть в Windows
-.\LightBar.exe     # окно; с /tray — сразу в трей
+.\build.ps1        # build LightBar.exe; needs only .NET Framework 4, which ships with Windows
+.\LightBar.exe     # open the window; with /tray it starts in the tray
 ```
 
-LightBar общается с лампой напрямую по USB HID. Программы и DLL ASUS не нужны.
+LightBar talks to the lamp directly over USB HID. No ASUS software or DLLs are required.
 
 ```powershell
 .\lightbar.ps1 status
-.\lightbar.ps1 preset Ночь
+.\lightbar.ps1 preset Ночь   # preset name as stored in settings.json
 ```
 
 ```powershell
@@ -29,14 +29,14 @@ $h = @{ Authorization = "Bearer $env:LIGHTBAR_KEY" }
 Invoke-RestMethod http://127.0.0.1:47370/api/toggle -Method Post -Headers $h
 ```
 
-## Документация
+## Documentation
 
-Начните с [оглавления](docs/README.md). Документация лежит в `docs/` и готова к публикации в вики репозитория: `.\tools\wiki.ps1 publish` (см. [устройство кода](docs/architecture.md#документация-и-вики)).
+The documentation is in Russian. Start with the [table of contents](docs/README.md). It lives in `docs/` and can be published to the repository wiki with `.\tools\wiki.ps1 publish` (see [code structure](docs/architecture.md#документация-и-вики)).
 
 | | |
 |---|---|
-| [Руководство пользователя](docs/user-guide.md) | окно, трей, пресеты, автоматика, настройки, `settings.json`, неполадки |
-| [HTTP API](docs/api.md) | ключи, безопасность, все команды, ошибки, примеры для PowerShell, curl, AutoHotkey, Python |
-| [Командная строка](docs/cli.md) | `lightbar.ps1` |
-| [Лампа и протокол](docs/device.md) | USB HID-протокол, формула белого, особенности RGB, замеры |
-| [Устройство кода и сборка](docs/architecture.md) | файлы, слои, потоки, сборка, ограничения C# 5 |
+| [User guide](docs/user-guide.md) | window, tray, presets, automation, settings, `settings.json`, troubleshooting |
+| [HTTP API](docs/api.md) | keys, security, all commands, errors, examples for PowerShell, curl, AutoHotkey, Python |
+| [Command line](docs/cli.md) | `lightbar.ps1` |
+| [Lamp and protocol](docs/device.md) | USB HID protocol, white formula, RGB quirks, measurements |
+| [Code structure and build](docs/architecture.md) | files, layers, threads, build, C# 5 limitations |
