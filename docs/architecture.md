@@ -7,6 +7,7 @@
 | `src/LightBarCore.cs` | Ядро. `DeviceInfo`, `LightState`, `RgbEffect`, класс `LightBarDevice`: протокол лампы (команды и запросы, см. [device.md](device.md#формат-отчётов)), поиск, чтение и запись, пересчёт белого, `FadeTo` и `FadeAll` (переход сразу на нескольких лампах). Не зависит от WinForms: его же подключает `lightbar.ps1`. |
 | `src/LightBarHid.cs` | `HidDevice`: системный доступ к HID через `setupapi.dll`, `hid.dll` и `kernel32.dll` (поиск по VID/PID, открытие, `HidD_SetOutputReport`, чтение входных отчётов с таймаутом). Ничего не знает о лампе. |
 | `src/LightBarApp.cs` | Приложение. `AppSettings` (settings.json), `PresetData`, `Autostart`, `LampController` (все подключённые лампы, выбор целевых, повтор при ошибке, вкл/выкл, автоматика блокировки и сна), `AppIcon`, `MainForm` (окно и трей), `Program` (точка входа, один экземпляр). |
+| `src/Lang.cs` | `L`: язык интерфейса (`auto`, `ru`, `en`) и тексты парами `L.T("рус", "eng")`, по месту показа. Переключает и `Msg` в `LightBarHid.cs`: язык ошибок ядра и HID. `lightbar.ps1` подключает только ядро и HID, `Msg` у него по умолчанию русский, поэтому `Lang.cs` ему не нужен. |
 | `src/SessionInfo.cs` | `SessionInfo.IsActiveConsole`: сеанс процесса сейчас на консоли (для нескольких пользователей Windows, см. [Один экземпляр](#один-экземпляр)). |
 | `src/ApiServer.cs` | HTTP-сервер на `TcpListener(127.0.0.1)`: разбор запроса, проверка `Host` и ключа, JSON-ответ. `ApiKeys`: генерация ключа и SHA-256. |
 | `src/ApiHandler.cs` | Маршруты API и разбор параметров. Вызывает `LampController` в потоке окна. |

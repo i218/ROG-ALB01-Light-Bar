@@ -53,7 +53,7 @@ namespace LightBar
     {
         public int Code;
         public LightBarException(string what, int code)
-            : base(string.Format("{0}: код ошибки {1}", what, code)) { Code = code; }
+            : base(string.Format(Msg.T("{0}: код ошибки {1}", "{0}: error code {1}"), what, code)) { Code = code; }
         public LightBarException(string message) : base(message) { Code = -1; }
     }
 
@@ -201,7 +201,7 @@ namespace LightBar
             {
                 int left = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
                 byte[] a = left > 0 ? hid.ReadReport(left) : null;
-                if (a == null) throw new LightBarException(string.Format("Лампа не ответила на запрос 0x{0:X2}", cmd));
+                if (a == null) throw new LightBarException(string.Format(Msg.T("Лампа не ответила на запрос 0x{0:X2}", "The lamp did not answer request 0x{0:X2}"), cmd));
                 if (a.Length >= ReportLength && a[0] == ReportId && a[1] == cmd) return a;
             }
         }
@@ -266,7 +266,7 @@ namespace LightBar
         public void SetWhiteChannels(byte cold, byte warm)
         {
             if (cold + warm > MaxWhiteSum)
-                throw new LightBarException(string.Format("Сумма каналов {0} больше лимита {1}", cold + warm, MaxWhiteSum));
+                throw new LightBarException(string.Format(Msg.T("Сумма каналов {0} больше лимита {1}", "Channel sum {0} is over the limit {1}"), cold + warm, MaxWhiteSum));
             lock (sync) WriteWhite(cold, warm);
         }
 
@@ -309,7 +309,7 @@ namespace LightBar
         {
             lock (sync)
             {
-                if (s.Cold + s.Warm > MaxWhiteSum) throw new LightBarException("Сумма белых каналов больше лимита");
+                if (s.Cold + s.Warm > MaxWhiteSum) throw new LightBarException(Msg.T("Сумма белых каналов больше лимита", "White channel sum is over the limit"));
                 WriteWhite(s.Cold, s.Warm);
                 SendRgb(s.Effect, s.R, s.G, s.B);
             }
@@ -366,7 +366,7 @@ namespace LightBar
         public static Dictionary<LightBarDevice, Exception> FadeAll(IList<LightBarDevice> devs, IList<LightState> from, IList<LightState> to, int durationMs)
         {
             foreach (LightState s in to)
-                if (s.Cold + s.Warm > MaxWhiteSum) throw new LightBarException("Сумма белых каналов больше лимита");
+                if (s.Cold + s.Warm > MaxWhiteSum) throw new LightBarException(Msg.T("Сумма белых каналов больше лимита", "White channel sum is over the limit"));
             Dictionary<LightBarDevice, Exception> failed = new Dictionary<LightBarDevice, Exception>();
             int n = devs.Count, locked = 0;
             try

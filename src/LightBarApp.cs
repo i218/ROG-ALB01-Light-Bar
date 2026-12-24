@@ -86,6 +86,7 @@ namespace LightBar
         public const int CurrentVersion = 2;
 
         public int SettingsVersion = CurrentVersion;
+        public string Language = L.Auto;    // auto — как в Windows, ru, en
         public bool TrayEnabled = true;
         public bool StartWithWindows = true;
         public bool OffOnLock = true;
@@ -139,8 +140,9 @@ namespace LightBar
                     string text = File.ReadAllText(path, Encoding.UTF8);
                     JavaScriptSerializer ser = new JavaScriptSerializer();
                     raw = ser.DeserializeObject(text) as Dictionary<string, object>;
-                    if (raw == null) throw new FormatException("в файле нет JSON-объекта");
+                    if (raw == null) throw new FormatException(L.T("в файле нет JSON-объекта", "the file has no JSON object"));
                     s = ser.Deserialize<AppSettings>(text);
+                    L.Set(s.Language);   // предупреждения ниже — уже на языке из настроек
                 }
                 catch (Exception ex)
                 {
@@ -151,14 +153,18 @@ namespace LightBar
                     {
                         File.Move(path, bad);
                         needSave = true;
-                        warning = string.Format("Файл настроек не читается: {0}\n\nОн сохранён как {1}, программа запущена с настройками по умолчанию. " +
-                            "Пресеты и ключи API можно перенести из этой копии.", reason, Path.GetFileName(bad));
+                        warning = string.Format(L.T("Файл настроек не читается: {0}\n\nОн сохранён как {1}, программа запущена с настройками по умолчанию. " +
+                            "Пресеты и ключи API можно перенести из этой копии.",
+                            "The settings file cannot be read: {0}\n\nIt was saved as {1}, and the program started with default settings. " +
+                            "Presets and API keys can be copied over from that file."), reason, Path.GetFileName(bad));
                     }
                     catch (Exception mv)
                     {
                         blockSave = true;   // не смогли отложить испорченный файл — не трогаем его вовсе
-                        warning = string.Format("Файл настроек не читается: {0}\n\nОтложить его в сторону не удалось ({1}), поэтому изменения настроек " +
-                            "в этом запуске сохраняться не будут.", reason, mv.Message);
+                        warning = string.Format(L.T("Файл настроек не читается: {0}\n\nОтложить его в сторону не удалось ({1}), поэтому изменения настроек " +
+                            "в этом запуске сохраняться не будут.",
+                            "The settings file cannot be read: {0}\n\nIt could not be moved aside ({1}), so settings changes " +
+                            "will not be saved during this run."), reason, mv.Message);
                     }
                 }
             }
@@ -177,8 +183,10 @@ namespace LightBar
                     string bak = path + ".v" + fileVersion + ".bak";
                     try { if (!File.Exists(bak)) File.Copy(path, bak); } catch { }
                     if (fileVersion > CurrentVersion)
-                        warning = string.Format("Файл настроек записан более новой версией LightBar (формат {0}, эта программа знает {1}). " +
+                        warning = string.Format(L.T("Файл настроек записан более новой версией LightBar (формат {0}, эта программа знает {1}). " +
                             "Параметры, которых эта версия не знает, при сохранении пропадут. Копия файла: {2}.",
+                            "The settings file was written by a newer LightBar (format {0}, this version knows {1}). " +
+                            "Settings this version does not know will be lost when it saves. Backup copy: {2}."),
                             fileVersion, CurrentVersion, Path.GetFileName(bak));
                     else
                         s.Migrate(fileVersion, raw);
@@ -190,6 +198,8 @@ namespace LightBar
                     if (!raw.ContainsKey(f.Name)) needSave = true;
             }
 
+            s.Language = L.Normalize(s.Language);
+            L.Set(s.Language);   // до Normalize: пресеты по умолчанию получают названия на этом языке
             s.Normalize();
             s.SettingsVersion = CurrentVersion;
             s.saveDisabled = blockSave;
@@ -202,7 +212,7 @@ namespace LightBar
         {
             string m = ex.Message ?? "";
             System.Text.RegularExpressions.Match pos = System.Text.RegularExpressions.Regex.Match(m, @"^(.*?)\s*\((\d+)\):");
-            if (pos.Success) return pos.Groups[1].Value + " (символ " + pos.Groups[2].Value + ")";
+            if (pos.Success) return pos.Groups[1].Value + L.T(" (символ ", " (character ") + pos.Groups[2].Value + ")";
             return m.Length > 200 ? m.Substring(0, 200) + "…" : m;
         }
 
@@ -255,21 +265,23 @@ namespace LightBar
             catch (Exception ex)
             {
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-                MessageBox.Show("Не удалось сохранить настройки: " + ex.Message +
-                    (ex is UnauthorizedAccessException ? "\n\nНет прав на запись в папку программы. Если программой пользуются несколько пользователей Windows, " +
-                        "каждому нужна своя копия в своей папке." : ""), "LightBar");
+                MessageBox.Show(L.T("Не удалось сохранить настройки: ", "Could not save settings: ") + ex.Message +
+                    (ex is UnauthorizedAccessException ? L.T("\n\nНет прав на запись в папку программы. Если программой пользуются несколько пользователей Windows, " +
+                        "каждому нужна своя копия в своей папке.",
+                        "\n\nNo permission to write to the program folder. If several Windows users run the program, " +
+                        "each needs their own copy in their own folder.") : ""), "LightBar");
             }
         }
 
-        // Пресеты по умолчанию — значения из DisplayWidget Center.
+        // Пресеты по умолчанию — значения из DisplayWidget Center. Названия — на языке интерфейса в момент создания.
         public static List<PresetData> DefaultPresets()
         {
             return new List<PresetData> {
-                new PresetData("Чтение", 100, 5050, RgbEffect.Off, 0, 0, 0),
-                new PresetData("Игра",    20, 5000, RgbEffect.Static, 255, 0, 0),
-                new PresetData("Ночь",    10, 2700, RgbEffect.Off, 0, 0, 0),
-                new PresetData("Кино",    30, 4000, RgbEffect.Off, 0, 0, 0),
-                new PresetData("Музыка",  30, 4000, RgbEffect.Breath, 255, 0, 255),
+                new PresetData(L.T("Чтение", "Reading"), 100, 5050, RgbEffect.Off, 0, 0, 0),
+                new PresetData(L.T("Игра", "Game"),    20, 5000, RgbEffect.Static, 255, 0, 0),
+                new PresetData(L.T("Ночь", "Night"),    10, 2700, RgbEffect.Off, 0, 0, 0),
+                new PresetData(L.T("Кино", "Movie"),    30, 4000, RgbEffect.Off, 0, 0, 0),
+                new PresetData(L.T("Музыка", "Music"),  30, 4000, RgbEffect.Breath, 255, 0, 255),
             };
         }
 
@@ -313,7 +325,7 @@ namespace LightBar
                     else if (k.GetValue(ValueName) != null) k.DeleteValue(ValueName, false);
                 }
             }
-            catch (Exception ex) { MessageBox.Show("Не удалось изменить автозапуск: " + ex.Message, "LightBar"); }
+            catch (Exception ex) { MessageBox.Show(L.T("Не удалось изменить автозапуск: ", "Could not change autostart: ") + ex.Message, "LightBar"); }
         }
     }
 
@@ -330,7 +342,14 @@ namespace LightBar
         List<string> seenPaths = new List<string>();
 
         public event EventHandler Changed;   // статус, подключение или состояние лампы
-        public string Status = "";
+        // Строка состояния — функция, а не готовый текст: её перечитывают при каждом показе,
+        // поэтому после смены языка она сразу на новом языке.
+        Func<string> statusText = delegate { return ""; };
+        bool statusError;   // в строке ошибка: «лампа не найдена» её не затирает
+        public string Status { get { return statusText(); } }
+        void SetStatus(Func<string> text, bool error) { statusText = text; statusError = error; }
+        void SetStatus(Func<string> text) { SetStatus(text, false); }
+        static string InactiveStatus() { return L.T("Компьютером пользуется другой пользователь: лампу не трогаю", "Another user is using the PC: leaving the lamp alone"); }
 
         // автоматическое выключение; свет каждой лампы хранится по её серийному номеру
         bool locked, suspended, autoOff;
@@ -351,7 +370,6 @@ namespace LightBar
         // блокировку обрабатываем с задержкой: при смене пользователя за ней идёт отключение консоли,
         // и тогда гасить лампы не надо — они переходят другому пользователю
         readonly System.Windows.Forms.Timer lockTimer = new System.Windows.Forms.Timer();
-        const string InactiveStatus = "Компьютером пользуется другой пользователь: лампу не трогаю";
 
         // на время одного запроса API: "" — все лампы, иначе серийный номер; null — как в настройках
         string lampOverride;
@@ -423,27 +441,38 @@ namespace LightBar
 
         void UpdateStatus()
         {
-            if (inactive) { Status = InactiveStatus; return; }
+            if (inactive) { SetStatus(InactiveStatus); return; }
             if (devs.Count == 0)
             {
-                if (Status == "" || !Status.StartsWith("Ошибка")) Status = "Лампа не найдена, ищу…";
+                if (!statusError) SetStatus(delegate { return L.T("Лампа не найдена, ищу…", "Lamp not found, searching…"); });
                 return;
             }
-            if (Targets().Count == 0) { Status = "Выбранная лампа SN " + TargetSerial + " не подключена"; return; }
+            string target = TargetSerial;
+            if (Targets().Count == 0) { SetStatus(delegate { return string.Format(L.T("Выбранная лампа SN {0} не подключена", "The selected lamp SN {0} is not connected"), target); }); return; }
             if (devs.Count == 1)
             {
-                LightBarDevice d = devs[0];
-                Status = string.Format("{0} ({1}), SN {2}, прошивка {3}", d.Info.ProductName, d.Info.ModelName, d.Serial, d.Info.FirmwareVersion);
+                DeviceInfo i = devs[0].Info;
+                string sn = devs[0].Serial;
+                SetStatus(delegate { return string.Format(L.T("{0} ({1}), SN {2}, прошивка {3}", "{0} ({1}), SN {2}, firmware {3}"), i.ProductName, i.ModelName, sn, i.FirmwareVersion); });
                 return;
             }
-            Status = string.Format("Подключено ламп: {0}. {1}", devs.Count,
-                TargetSerial == "" ? "Команды идут всем сразу." : "Команды идут лампе SN " + TargetSerial + ".");
+            int count = devs.Count;
+            SetStatus(delegate
+            {
+                return string.Format(L.T("Подключено ламп: {0}. {1}", "Lamps connected: {0}. {1}"), count,
+                    target == "" ? L.T("Команды идут всем сразу.", "Commands go to all of them.") : string.Format(L.T("Команды идут лампе SN {0}.", "Commands go to lamp SN {0}."), target));
+            });
         }
 
-        string Fail(LightBarDevice d, Exception ex)
+        void Fail(LightBarDevice d, Exception ex)
         {
-            return devs.Count > 1 ? "Ошибка, лампа SN " + d.Serial + ": " + ex.Message : "Ошибка: " + ex.Message;
+            bool many = devs.Count > 1;
+            string sn = d.Serial, msg = ex.Message;
+            SetStatus(delegate { return many ? string.Format(L.T("Ошибка, лампа SN {0}: {1}", "Error, lamp SN {0}: {1}"), sn, msg) : L.T("Ошибка: ", "Error: ") + msg; }, true);
         }
+
+        /// <summary>Сменился язык: строка состояния перечитывается сама, окну достаточно обновиться.</summary>
+        public void LanguageChanged() { Raise(); }
 
         // ---------- подключение ----------
         void DropDevice(LightBarDevice d)
@@ -466,7 +495,7 @@ namespace LightBar
                 seenPaths = LightBarDevice.DevicePaths();
                 devs.AddRange(LightBarDevice.OpenAll(known));
             }
-            catch (Exception ex) { Status = "Ошибка поиска лампы: " + ex.Message; }
+            catch (Exception ex) { string msg = ex.Message; SetStatus(delegate { return L.T("Ошибка поиска лампы: ", "Error looking for the lamp: ") + msg; }, true); }
             devs.Sort(delegate(LightBarDevice a, LightBarDevice b) { return string.Compare(a.Serial, b.Serial, StringComparison.OrdinalIgnoreCase); });
         }
 
@@ -474,8 +503,8 @@ namespace LightBar
         public bool Connect()
         {
             DropAll();
-            if (inactive) { Status = InactiveStatus; Raise(); return false; }
-            Status = "";
+            if (inactive) { SetStatus(InactiveStatus); Raise(); return false; }
+            SetStatus(delegate { return ""; });
             OpenNew();
             UpdateStatus();
             if (devs.Count == 0) reconnectTimer.Start();
@@ -528,20 +557,20 @@ namespace LightBar
             try { action(d); return true; }
             catch (Exception ex)
             {
-                Status = Fail(d, ex);
+                Fail(d, ex);
                 string sn = d.Serial;
                 DropDevice(d);
                 OpenNew();
                 LightBarDevice again = BySerial(sn);
                 if (again == null) return false;
                 try { action(again); return true; }
-                catch (Exception ex2) { Status = Fail(again, ex2); DropDevice(again); return false; }
+                catch (Exception ex2) { Fail(again, ex2); DropDevice(again); return false; }
             }
         }
 
         bool EnsureConnected()
         {
-            if (inactive) { Status = InactiveStatus; return false; }
+            if (inactive) { SetStatus(InactiveStatus); return false; }
             if (devs.Count == 0 && !Connect()) return false;
             if (Targets().Count == 0) { UpdateStatus(); return false; }
             return true;
@@ -602,7 +631,7 @@ namespace LightBar
             foreach (LightBarDevice d in list)
             {
                 Exception ex;
-                if (failed.TryGetValue(d, out ex)) { Status = Fail(d, ex); DropDevice(d); }
+                if (failed.TryGetValue(d, out ex)) { Fail(d, ex); DropDevice(d); }
                 else ok.Add(d.Serial);
             }
             if (failed.Count > 0) { OpenNew(); reconnectTimer.Start(); }
@@ -718,7 +747,7 @@ namespace LightBar
                 lockTimer.Stop();
                 reconnectTimer.Stop();
                 DropAll();
-                Status = InactiveStatus;
+                SetStatus(InactiveStatus);
                 Raise();
             }
             else if (active && inactive)
@@ -734,7 +763,7 @@ namespace LightBar
                     Dictionary<string, LightState> cur = ReadStates(new List<LightBarDevice>(devs)), lit = new Dictionary<string, LightState>(StringComparer.OrdinalIgnoreCase);
                     foreach (KeyValuePair<string, LightState> kv in cur) if (!kv.Value.IsDark) lit[kv.Key] = kv.Value;
                     FadeEach(lit, Same(lit, Dark()), Fade);
-                    Status = "Лампа погашена автоматически (блокировка)";
+                    SetStatus(delegate { return L.T("Лампа погашена автоматически (блокировка)", "Lamp turned off automatically (lock)"); });
                 }
                 else
                 {
@@ -771,7 +800,8 @@ namespace LightBar
                 autoOff = true;
                 pendingRestore.Clear();
                 FadeEach(cur, Same(cur, Dark()), Fade);
-                Status = "Лампа погашена автоматически (" + (suspended ? "сон" : "блокировка") + ")";
+                bool sleep = suspended;
+                SetStatus(delegate { return sleep ? L.T("Лампа погашена автоматически (сон)", "Lamp turned off automatically (sleep)") : L.T("Лампа погашена автоматически (блокировка)", "Lamp turned off automatically (lock)"); });
                 Raise();
             }
             else if (!ShouldBeOff && autoOff)
@@ -799,7 +829,7 @@ namespace LightBar
             }
             if (pendingRestore.Count == 0) UpdateStatus();
             else if (++restoreAttempts < 15) reconnectTimer.Start();
-            else { pendingRestore.Clear(); Status = "Не удалось вернуть свет: лампа не появилась за 30 секунд"; }
+            else { pendingRestore.Clear(); SetStatus(delegate { return L.T("Не удалось вернуть свет: лампа не появилась за 30 секунд", "Could not restore the light: the lamp did not appear within 30 seconds"); }, true); }
             Raise();
         }
 
@@ -836,7 +866,7 @@ namespace LightBar
             settings.ShutdownSaved = saved;
             settings.Save();
             FadeEach(lit, Same(lit, Dark()), Math.Min(Fade, ShutdownFadeMax));
-            Status = "Лампа погашена: Windows завершает работу";
+            SetStatus(delegate { return L.T("Лампа погашена: Windows завершает работу", "Lamp turned off: Windows is shutting down"); });
             Raise();
         }
 
@@ -934,7 +964,15 @@ namespace LightBar
         readonly bool startHidden;
 
         static readonly RgbEffect[] EffectOrder = { RgbEffect.Off, RgbEffect.Static, RgbEffect.Breath, RgbEffect.Strobe, RgbEffect.Cycle, RgbEffect.Rainbow };
-        static readonly string[] EffectNames = { "Выкл", "Статичный цвет", "Дыхание", "Стробоскоп", "Цикл цветов", "Радуга" };
+        static string[] EffectNames
+        {
+            get
+            {
+                return new[] { L.T("Выкл", "Off"), L.T("Статичный цвет", "Static color"), L.T("Дыхание", "Breathing"),
+                               L.T("Стробоскоп", "Strobe"), L.T("Цикл цветов", "Color cycle"), L.T("Радуга", "Rainbow") };
+            }
+        }
+        ComboBox cmbLang;
 
         public MainForm(AppSettings s, bool startInTray)
         {
@@ -969,55 +1007,87 @@ namespace LightBar
         }
 
         // ---------------- построение интерфейса ----------------
+        /// <summary>Пересобрать окно на текущем языке: элементы создаются заново, лампам ничего не отправляется.</summary>
+        void RebuildUi()
+        {
+            SuspendLayout();
+            try
+            {
+                Control[] old = new Control[Controls.Count];
+                Controls.CopyTo(old, 0);
+                Controls.Clear();
+                foreach (Control c in old) c.Dispose();
+                lampListKey = null;   // список ламп заполнится заново на новом языке
+                updatingUi = true;
+                try { BuildUi(); } finally { updatingUi = false; }
+                RebuildTrayMenu();
+                UpdateApi();
+                RefreshFromLamp();
+            }
+            finally { ResumeLayout(); }
+        }
+
+        void OnLanguageUi()
+        {
+            if (cmbLang.SelectedIndex < 0) return;
+            string lang = L.Settings[cmbLang.SelectedIndex];
+            if (lang == settings.Language) return;
+            settings.Language = lang;
+            settings.Save();
+            L.Set(lang);
+            // пересобрать после выхода из обработчика: список, в котором сейчас выбирают, тоже пересоздаётся
+            BeginInvoke((MethodInvoker)delegate { RebuildUi(); lamp.LanguageChanged(); });
+        }
+
         void BuildUi()
         {
             int y = 10;
-            Controls.Add(new Label { Text = "Лампа", Left = 22, Top = y + 4, Width = 76 });
+            Controls.Add(new Label { Text = L.T("Лампа", "Lamp"), Left = 22, Top = y + 4, Width = 76 });
             cmbLamp = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Left = 110, Top = y, Width = 320 };
             cmbLamp.SelectedIndexChanged += delegate { if (!updatingUi) OnLampSelected(); };
             Controls.Add(cmbLamp);
             y += 32;
 
-            GroupBox gWhite = Group("Белый свет", ref y, 112);
+            GroupBox gWhite = Group(L.T("Белый свет", "White light"), ref y, 112);
             trkBright = Track(gWhite, 22, 0, 100, 10, 1, 10);
             lblBright = Value(gWhite, 22);
-            Caption(gWhite, "Яркость", 22);
+            Caption(gWhite, L.T("Яркость", "Brightness"), 22);
             trkKelvin = Track(gWhite, 64, LightBarDevice.MinKelvin, LightBarDevice.MaxKelvin, 500, 50, 500);
             lblKelvin = Value(gWhite, 64);
-            Caption(gWhite, "Температура", 64);
+            Caption(gWhite, L.T("Температура", "Temperature"), 64);
             trkBright.ValueChanged += delegate { OnWhiteSlider(); };
             trkKelvin.ValueChanged += delegate { OnWhiteSlider(); };
 
-            GroupBox gRgb = Group("RGB-подсветка", ref y, 64);
-            Caption(gRgb, "Эффект", 24);
+            GroupBox gRgb = Group(L.T("RGB-подсветка", "RGB lighting"), ref y, 64);
+            Caption(gRgb, L.T("Эффект", "Effect"), 24);
             cmbEffect = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Left = 100, Top = 24, Width = 170 };
             cmbEffect.Items.AddRange(EffectNames);
             cmbEffect.SelectedIndexChanged += delegate { if (!updatingUi) SendRgb(); };
             gRgb.Controls.Add(cmbEffect);
             pnlSwatch = new Panel { Left = 282, Top = 25, Width = 22, Height = 22, BorderStyle = BorderStyle.FixedSingle, BackColor = rgbColor };
             gRgb.Controls.Add(pnlSwatch);
-            btnColor = new Button { Text = "Цвет…", Left = 312, Top = 23, Width = 100 };
+            btnColor = new Button { Text = L.T("Цвет…", "Color…"), Left = 312, Top = 23, Width = 100 };
             btnColor.Click += delegate { PickColor(); };
             gRgb.Controls.Add(btnColor);
 
-            GroupBox gPreset = Group("Пресеты", ref y, 64);
+            GroupBox gPreset = Group(L.T("Пресеты", "Presets"), ref y, 64);
             cmbPreset = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Left = 12, Top = 24, Width = 150 };
             gPreset.Controls.Add(cmbPreset);
-            Button btnApply = SmallButton(gPreset, "Применить", 170, 24);
+            Button btnApply = SmallButton(gPreset, L.T("Применить", "Apply"), 170, 24);
             btnApply.Click += delegate { ApplySelectedPreset(); };
-            Button btnSave = SmallButton(gPreset, "Сохранить…", 252, 24);
+            Button btnSave = SmallButton(gPreset, L.T("Сохранить…", "Save…"), 252, 24);
             btnSave.Click += delegate { SavePreset(); };
-            Button btnDel = SmallButton(gPreset, "Удалить", 334, 24);
+            Button btnDel = SmallButton(gPreset, L.T("Удалить", "Delete"), 334, 24);
             btnDel.Click += delegate { DeletePreset(); };
             cmbPreset.DoubleClick += delegate { ApplySelectedPreset(); };
 
-            GroupBox gSet = Group("Настройки", ref y, 164);
-            chkTray = Check(gSet, "Иконка в трее (крестик сворачивает в трей)", 22, settings.TrayEnabled);
-            chkAutostart = Check(gSet, "Запускать вместе с Windows", 44, settings.StartWithWindows);
-            chkOffLock = Check(gSet, "Гасить лампу при блокировке ПК", 66, settings.OffOnLock);
-            chkOffSleep = Check(gSet, "Гасить лампу при сне ПК", 88, settings.OffOnSleep);
-            chkOffShutdown = Check(gSet, "Гасить лампу при выключении и перезагрузке ПК", 110, settings.OffOnShutdown);
-            chkFade = Check(gSet, "Плавное включение и выключение, мс:", 132, settings.FadeEnabled);
+            GroupBox gSet = Group(L.T("Настройки", "Settings"), ref y, 192);
+            chkTray = Check(gSet, L.T("Иконка в трее (крестик сворачивает в трей)", "Tray icon (the close button minimizes to the tray)"), 22, settings.TrayEnabled);
+            chkAutostart = Check(gSet, L.T("Запускать вместе с Windows", "Start with Windows"), 44, settings.StartWithWindows);
+            chkOffLock = Check(gSet, L.T("Гасить лампу при блокировке ПК", "Turn the lamp off when the PC is locked"), 66, settings.OffOnLock);
+            chkOffSleep = Check(gSet, L.T("Гасить лампу при сне ПК", "Turn the lamp off when the PC sleeps"), 88, settings.OffOnSleep);
+            chkOffShutdown = Check(gSet, L.T("Гасить лампу при выключении и перезагрузке ПК", "Turn the lamp off on PC shutdown and restart"), 110, settings.OffOnShutdown);
+            chkFade = Check(gSet, L.T("Плавное включение и выключение, мс:", "Smooth on and off, ms:"), 132, settings.FadeEnabled);
             chkFade.Width = 250;
             numFade = new NumericUpDown { Left = 266, Top = 132, Width = 70, Minimum = 50, Maximum = 3000, Increment = 50,
                                           Value = Math.Max(50, Math.Min(3000, settings.FadeMs)), Enabled = settings.FadeEnabled };
@@ -1026,13 +1096,19 @@ namespace LightBar
             chkTray.CheckedChanged += onSet; chkAutostart.CheckedChanged += onSet;
             chkOffLock.CheckedChanged += onSet; chkOffSleep.CheckedChanged += onSet; chkOffShutdown.CheckedChanged += onSet;
             chkFade.CheckedChanged += onSet; numFade.ValueChanged += onSet;
+            gSet.Controls.Add(new Label { Text = L.T("Язык:", "Language:"), Left = 12, Top = 164, Width = 70 });
+            cmbLang = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Left = 84, Top = 160, Width = 160 };
+            foreach (string l in L.Settings) cmbLang.Items.Add(L.SettingName(l));
+            cmbLang.SelectedIndex = Math.Max(0, Array.IndexOf(L.Settings, settings.Language));
+            cmbLang.SelectedIndexChanged += delegate { if (!updatingUi) OnLanguageUi(); };
+            gSet.Controls.Add(cmbLang);
 
             GroupBox gApi = Group("API", ref y, 78);
-            chkApi = Check(gApi, "Локальный API: http://127.0.0.1:", 22, settings.ApiEnabled);
+            chkApi = Check(gApi, L.T("Локальный API: http://127.0.0.1:", "Local API: http://127.0.0.1:"), 22, settings.ApiEnabled);
             chkApi.Width = 200;
             numPort = new NumericUpDown { Left = 214, Top = 22, Width = 70, Minimum = 1024, Maximum = 65535, Value = settings.ApiPort };
             gApi.Controls.Add(numPort);
-            Button btnKeys = new Button { Text = "Ключи…", Left = 312, Top = 21, Width = 100 };
+            Button btnKeys = new Button { Text = L.T("Ключи…", "Keys…"), Left = 312, Top = 21, Width = 100 };
             btnKeys.Click += delegate { using (KeysForm f = new KeysForm(settings, delegate { UpdateApi(); })) f.ShowDialog(this); };
             gApi.Controls.Add(btnKeys);
             lblApi = new Label { Left = 12, Top = 52, Width = 400, ForeColor = SystemColors.GrayText };
@@ -1040,10 +1116,10 @@ namespace LightBar
             chkApi.CheckedChanged += onSet;
             numPort.ValueChanged += onSet;
 
-            btnPower = new Button { Text = "Выключить лампу", Left = 10, Top = y + 4, Width = 160, Height = 30 };
+            btnPower = new Button { Text = PowerText(false), Left = 10, Top = y + 4, Width = 160, Height = 30 };
             btnPower.Click += delegate { lamp.TogglePower(); };
             Controls.Add(btnPower);
-            Button btnRefresh = new Button { Text = "Обновить", Left = 180, Top = y + 4, Width = 90, Height = 30 };
+            Button btnRefresh = new Button { Text = L.T("Обновить", "Refresh"), Left = 180, Top = y + 4, Width = 90, Height = 30 };
             btnRefresh.Click += delegate { if (!lamp.Connected) lamp.Connect(); else RefreshFromLamp(); };
             Controls.Add(btnRefresh);
             lblStatus = new Label { Left = 10, Top = y + 42, Width = 420, Height = 36, ForeColor = SystemColors.GrayText };
@@ -1104,13 +1180,13 @@ namespace LightBar
         void RebuildTrayMenu()
         {
             trayMenu.Items.Clear();
-            ToolStripMenuItem open = new ToolStripMenuItem("Открыть", null, delegate { ShowMain(); });
+            ToolStripMenuItem open = new ToolStripMenuItem(L.T("Открыть", "Open"), null, delegate { ShowMain(); });
             open.Font = new Font(open.Font, FontStyle.Bold);
             trayMenu.Items.Add(open);
             trayMenu.Items.Add(new ToolStripSeparator());
             bool dark = lamp.Connected && lamp.IsLampDark();
-            trayMenu.Items.Add(new ToolStripMenuItem(dark ? "Включить лампу" : "Выключить лампу", null, delegate { lamp.TogglePower(); }) { Enabled = lamp.Connected });
-            ToolStripMenuItem presets = new ToolStripMenuItem("Пресеты") { Enabled = lamp.Connected };
+            trayMenu.Items.Add(new ToolStripMenuItem(PowerText(dark), null, delegate { lamp.TogglePower(); }) { Enabled = lamp.Connected });
+            ToolStripMenuItem presets = new ToolStripMenuItem(L.T("Пресеты", "Presets")) { Enabled = lamp.Connected };
             foreach (PresetData p in settings.Presets)
             {
                 PresetData pp = p;
@@ -1120,8 +1196,8 @@ namespace LightBar
             List<LightBarDevice> lamps = lamp.Lamps;
             if (lamps.Count > 1 || settings.Lamp != "")
             {
-                ToolStripMenuItem which = new ToolStripMenuItem("Лампа") { Enabled = !lamp.Inactive };
-                which.DropDownItems.Add(new ToolStripMenuItem("Все лампы (" + lamps.Count + ")", null, delegate { lamp.SetTarget(""); }) { Checked = settings.Lamp == "" });
+                ToolStripMenuItem which = new ToolStripMenuItem(L.T("Лампа", "Lamp")) { Enabled = !lamp.Inactive };
+                which.DropDownItems.Add(new ToolStripMenuItem(string.Format(L.T("Все лампы ({0})", "All lamps ({0})"), lamps.Count), null, delegate { lamp.SetTarget(""); }) { Checked = settings.Lamp == "" });
                 foreach (LightBarDevice d in lamps)
                 {
                     string sn = d.Serial;
@@ -1131,11 +1207,18 @@ namespace LightBar
                 trayMenu.Items.Add(which);
             }
             trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add(new ToolStripMenuItem("Гасить при блокировке", null, delegate { chkOffLock.Checked = !chkOffLock.Checked; }) { Checked = settings.OffOnLock });
-            trayMenu.Items.Add(new ToolStripMenuItem("Гасить при сне", null, delegate { chkOffSleep.Checked = !chkOffSleep.Checked; }) { Checked = settings.OffOnSleep });
-            trayMenu.Items.Add(new ToolStripMenuItem("Гасить при выключении ПК", null, delegate { chkOffShutdown.Checked = !chkOffShutdown.Checked; }) { Checked = settings.OffOnShutdown });
+            trayMenu.Items.Add(new ToolStripMenuItem(L.T("Гасить при блокировке", "Turn off when locked"), null, delegate { chkOffLock.Checked = !chkOffLock.Checked; }) { Checked = settings.OffOnLock });
+            trayMenu.Items.Add(new ToolStripMenuItem(L.T("Гасить при сне", "Turn off during sleep"), null, delegate { chkOffSleep.Checked = !chkOffSleep.Checked; }) { Checked = settings.OffOnSleep });
+            trayMenu.Items.Add(new ToolStripMenuItem(L.T("Гасить при выключении ПК", "Turn off at PC shutdown"), null, delegate { chkOffShutdown.Checked = !chkOffShutdown.Checked; }) { Checked = settings.OffOnShutdown });
+            ToolStripMenuItem langMenu = new ToolStripMenuItem(L.T("Язык", "Language"));
+            for (int i = 0; i < L.Settings.Length; i++)
+            {
+                int ii = i;
+                langMenu.DropDownItems.Add(new ToolStripMenuItem(L.SettingName(L.Settings[i]), null, delegate { cmbLang.SelectedIndex = ii; }) { Checked = settings.Language == L.Settings[i] });
+            }
+            trayMenu.Items.Add(langMenu);
             trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add(new ToolStripMenuItem("Выход", null, delegate { ExitApp(); }));
+            trayMenu.Items.Add(new ToolStripMenuItem(L.T("Выход", "Exit"), null, delegate { ExitApp(); }));
         }
 
         // ---------------- жизненный цикл ----------------
@@ -1258,7 +1341,7 @@ namespace LightBar
             {
                 cmbLamp.Items.Clear();
                 lampChoices.Clear();
-                cmbLamp.Items.Add(lamps.Count == 1 ? "Все лампы (подключена одна)" : "Все лампы сразу (" + lamps.Count + ")");
+                cmbLamp.Items.Add(lamps.Count == 1 ? L.T("Все лампы (подключена одна)", "All lamps (one connected)") : string.Format(L.T("Все лампы сразу ({0})", "All lamps at once ({0})"), lamps.Count));
                 lampChoices.Add("");
                 foreach (LightBarDevice d in lamps)
                 {
@@ -1267,7 +1350,7 @@ namespace LightBar
                 }
                 if (settings.Lamp != "" && !lamp.HasLamp(settings.Lamp))
                 {
-                    cmbLamp.Items.Add("SN " + settings.Lamp + " — не подключена");
+                    cmbLamp.Items.Add(string.Format(L.T("SN {0} — не подключена", "SN {0} — not connected"), settings.Lamp));
                     lampChoices.Add(settings.Lamp);
                 }
                 int sel = lampChoices.FindIndex(delegate(string sn) { return string.Equals(sn, settings.Lamp, StringComparison.OrdinalIgnoreCase); });
@@ -1291,7 +1374,7 @@ namespace LightBar
             bool ok = lamp.Connected;
             foreach (Control c in new Control[] { trkBright, trkKelvin, cmbEffect, btnColor, btnPower, cmbPreset })
                 c.Enabled = ok;
-            if (!ok) { tray.Icon = iconOff; tray.Text = "LightBar — лампа не найдена"; return; }
+            if (!ok) { tray.Icon = iconOff; tray.Text = L.T("LightBar — лампа не найдена", "LightBar — lamp not found"); return; }
 
             LightState s = lamp.ReadState();
             if (s == null) { lblStatus.Text = lamp.Status; return; }
@@ -1313,9 +1396,9 @@ namespace LightBar
             finally { updatingUi = false; }
 
             bool dark = s.IsDark;
-            btnPower.Text = dark ? "Включить лампу" : "Выключить лампу";
+            btnPower.Text = PowerText(dark);
             tray.Icon = dark ? iconOff : iconOn;
-            string t = dark ? "LightBar — выключена" : string.Format("LightBar — {0} %, {1} K", trkBright.Value, trkKelvin.Value);
+            string t = dark ? L.T("LightBar — выключена", "LightBar — off") : string.Format("LightBar — {0} %, {1} K", trkBright.Value, trkKelvin.Value);
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
         }
 
@@ -1360,9 +1443,11 @@ namespace LightBar
             // считаем по ползункам, а не читаем лампу: полное чтение занимает ~50 мс и тормозит ползунки
             lblStatus.Text = lamp.Status;
             bool dark = trkBright.Value == 0 && cmbEffect.SelectedIndex <= 0;
-            btnPower.Text = dark ? "Включить лампу" : "Выключить лампу";
+            btnPower.Text = PowerText(dark);
             tray.Icon = dark ? iconOff : iconOn;
         }
+
+        static string PowerText(bool dark) { return dark ? L.T("Включить лампу", "Turn lamp on") : L.T("Выключить лампу", "Turn lamp off"); }
 
         void PickColor()
         {
@@ -1402,7 +1487,7 @@ namespace LightBar
 
         void SavePreset()
         {
-            string name = Prompt("Название пресета:", SelectedPreset != null ? SelectedPreset.Name : "Мой пресет");
+            string name = Prompt(L.T("Название пресета:", "Preset name:"), SelectedPreset != null ? SelectedPreset.Name : L.T("Мой пресет", "My preset"));
             if (string.IsNullOrEmpty(name)) return;
             RgbEffect fx = EffectOrder[Math.Max(0, cmbEffect.SelectedIndex)];
             PresetData np = new PresetData(name, trkBright.Value, trkKelvin.Value, fx, rgbColor.R, rgbColor.G, rgbColor.B);
@@ -1417,7 +1502,7 @@ namespace LightBar
         {
             PresetData p = SelectedPreset;
             if (p == null) return;
-            if (MessageBox.Show(this, "Удалить пресет «" + p.Name + "»?", "LightBar", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (MessageBox.Show(this, string.Format(L.T("Удалить пресет «{0}»?", "Delete preset \"{0}\"?"), p.Name), "LightBar", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             settings.Presets.Remove(p);
             settings.Save();
             RebuildPresetList();
@@ -1456,19 +1541,19 @@ namespace LightBar
             if (!settings.ApiEnabled)
             {
                 api.Stop();
-                lblApi.Text = "API выключен";
+                lblApi.Text = L.T("API выключен", "API is off");
             }
             else if (lamp.Inactive)
             {
                 api.Stop();
-                lblApi.Text = "API остановлен: за компьютером другой пользователь, порт отдан его копии";
+                lblApi.Text = L.T("API остановлен: за компьютером другой пользователь, порт отдан его копии", "API stopped: another user is at the PC, the port is left to their copy");
             }
             else
             {
                 if (!api.Running || api.Port != settings.ApiPort) api.Start(settings.ApiPort);
-                if (!api.Running) lblApi.Text = "Не удалось запустить API: " + api.LastError;
-                else if (settings.ApiKeys.Count == 0) lblApi.Text = "API работает, но ключей нет: все запросы отклоняются";
-                else lblApi.Text = string.Format("Работает: http://127.0.0.1:{0}/api · ключей: {1}", api.Port, settings.ApiKeys.Count);
+                if (!api.Running) lblApi.Text = L.T("Не удалось запустить API: ", "Could not start the API: ") + api.LastError;
+                else if (settings.ApiKeys.Count == 0) lblApi.Text = L.T("API работает, но ключей нет: все запросы отклоняются", "API is running, but there are no keys: every request is rejected");
+                else lblApi.Text = string.Format(L.T("Работает: http://127.0.0.1:{0}/api · ключей: {1}", "Running: http://127.0.0.1:{0}/api · keys: {1}"), api.Port, settings.ApiKeys.Count);
             }
             numPort.Enabled = true;
         }

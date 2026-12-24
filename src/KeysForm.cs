@@ -14,7 +14,7 @@ namespace LightBar
                 Label l = new Label { Text = text, Left = 10, Top = 10, Width = 280 };
                 TextBox tb = new TextBox { Text = value, Left = 10, Top = 32, Width = 280 };
                 Button ok = new Button { Text = "OK", Left = 130, Top = 62, Width = 75, DialogResult = DialogResult.OK };
-                Button cancel = new Button { Text = "Отмена", Left = 215, Top = 62, Width = 75, DialogResult = DialogResult.Cancel };
+                Button cancel = new Button { Text = L.T("Отмена", "Cancel"), Left = 215, Top = 62, Width = 75, DialogResult = DialogResult.Cancel };
                 f.Controls.AddRange(new Control[] { l, tb, ok, cancel });
                 f.AcceptButton = ok; f.CancelButton = cancel;
                 return f.ShowDialog(owner) == DialogResult.OK ? tb.Text.Trim() : null;
@@ -24,18 +24,19 @@ namespace LightBar
         /// <summary>Показать новый ключ один раз, с кнопкой копирования.</summary>
         public static void ShowNewKey(IWin32Window owner, string name, string key)
         {
-            using (Form f = new Form { Text = "Новый ключ API", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(460, 150), MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Font = new Font("Segoe UI", 9f) })
+            using (Form f = new Form { Text = L.T("Новый ключ API", "New API key"), FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(460, 150), MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Font = new Font("Segoe UI", 9f) })
             {
                 Label l = new Label
                 {
-                    Text = "Ключ «" + name + "» создан. Скопируйте его сейчас: он показывается только один раз, программа хранит лишь его хеш.",
+                    Text = string.Format(L.T("Ключ «{0}» создан. Скопируйте его сейчас: он показывается только один раз, программа хранит лишь его хеш.",
+                        "Key \"{0}\" created. Copy it now: it is shown only once, the program keeps only its hash."), name),
                     Left = 10, Top = 10, Width = 440, Height = 36
                 };
                 TextBox tb = new TextBox { Text = key, Left = 10, Top = 52, Width = 440, ReadOnly = true, Font = new Font("Consolas", 10f) };
-                Label usage = new Label { Text = "Заголовок запроса:  Authorization: Bearer <ключ>", Left = 10, Top = 82, Width = 440, ForeColor = SystemColors.GrayText };
-                Button copy = new Button { Text = "Копировать", Left = 254, Top = 112, Width = 110 };
-                copy.Click += delegate { try { Clipboard.SetText(key); copy.Text = "Скопировано"; } catch { } };
-                Button ok = new Button { Text = "Готово", Left = 370, Top = 112, Width = 80, DialogResult = DialogResult.OK };
+                Label usage = new Label { Text = L.T("Заголовок запроса:  Authorization: Bearer <ключ>", "Request header:  Authorization: Bearer <key>"), Left = 10, Top = 82, Width = 440, ForeColor = SystemColors.GrayText };
+                Button copy = new Button { Text = L.T("Копировать", "Copy"), Left = 254, Top = 112, Width = 110 };
+                copy.Click += delegate { try { Clipboard.SetText(key); copy.Text = L.T("Скопировано", "Copied"); } catch { } };
+                Button ok = new Button { Text = L.T("Готово", "Done"), Left = 370, Top = 112, Width = 80, DialogResult = DialogResult.OK };
                 f.Controls.AddRange(new Control[] { l, tb, usage, copy, ok });
                 f.AcceptButton = ok; f.CancelButton = ok;
                 f.Shown += delegate { tb.SelectAll(); tb.Focus(); };
@@ -54,7 +55,7 @@ namespace LightBar
         {
             this.settings = settings;
             this.onChanged = onChanged;
-            Text = "Ключи API";
+            Text = L.T("Ключи API", "API keys");
             Font = new Font("Segoe UI", 9f);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterParent;
@@ -63,20 +64,20 @@ namespace LightBar
 
             Controls.Add(new Label
             {
-                Text = "Каждая программа, которая управляет лампой через API, получает свой ключ. Отзовите ключ, и она потеряет доступ.",
+                Text = L.T("Каждая программа, которая управляет лампой через API, получает свой ключ. Отзовите ключ, и она потеряет доступ.", "Each program that controls the lamp through the API gets its own key. Revoke a key and that program loses access."),
                 Left = 10, Top = 10, Width = 460, Height = 36
             });
             list = new ListView { Left = 10, Top = 50, Width = 460, Height = 190, View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false };
-            list.Columns.Add("Название", 190);
-            list.Columns.Add("Начало ключа", 120);
-            list.Columns.Add("Создан", 130);
+            list.Columns.Add(L.T("Название", "Name"), 190);
+            list.Columns.Add(L.T("Начало ключа", "Key prefix"), 120);
+            list.Columns.Add(L.T("Создан", "Created"), 130);
             Controls.Add(list);
 
-            Button create = new Button { Text = "Создать…", Left = 10, Top = 252, Width = 100 };
+            Button create = new Button { Text = L.T("Создать…", "Create…"), Left = 10, Top = 252, Width = 100 };
             create.Click += delegate { CreateKey(); };
-            Button revoke = new Button { Text = "Отозвать", Left = 116, Top = 252, Width = 100 };
+            Button revoke = new Button { Text = L.T("Отозвать", "Revoke"), Left = 116, Top = 252, Width = 100 };
             revoke.Click += delegate { RevokeKey(); };
-            Button close = new Button { Text = "Закрыть", Left = 370, Top = 252, Width = 100, DialogResult = DialogResult.OK };
+            Button close = new Button { Text = L.T("Закрыть", "Close"), Left = 370, Top = 252, Width = 100, DialogResult = DialogResult.OK };
             Controls.AddRange(new Control[] { create, revoke, close });
             CancelButton = close;
             Fill();
@@ -95,7 +96,7 @@ namespace LightBar
 
         void CreateKey()
         {
-            string name = Dialogs.Prompt(this, "Для чего ключ (название):", "Скрипт");
+            string name = Dialogs.Prompt(this, L.T("Для чего ключ (название):", "What is the key for (name):"), L.T("Скрипт", "Script"));
             if (string.IsNullOrEmpty(name)) return;
             string hash, prefix;
             string key = ApiKeys.Generate(out hash, out prefix);
@@ -110,7 +111,8 @@ namespace LightBar
         {
             if (list.SelectedItems.Count == 0) return;
             ApiKeyData k = (ApiKeyData)list.SelectedItems[0].Tag;
-            if (MessageBox.Show(this, "Отозвать ключ «" + k.Name + "»? Программы с этим ключом сразу потеряют доступ.", "LightBar",
+            if (MessageBox.Show(this, string.Format(L.T("Отозвать ключ «{0}»? Программы с этим ключом сразу потеряют доступ.",
+                    "Revoke key \"{0}\"? Programs using it lose access immediately."), k.Name), "LightBar",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             settings.ApiKeys.Remove(k);
             settings.Save();

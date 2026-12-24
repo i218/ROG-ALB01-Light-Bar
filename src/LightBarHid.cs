@@ -10,6 +10,14 @@ using Microsoft.Win32.SafeHandles;
 
 namespace LightBar
 {
+    /// <summary>Язык сообщений об ошибках ядра и HID. По умолчанию русский (так пишет lightbar.ps1);
+    /// приложение переключает его вместе с языком интерфейса.</summary>
+    public static class Msg
+    {
+        public static volatile bool English;
+        public static string T(string ru, string en) { return English ? en : ru; }
+    }
+
     public sealed class HidDevice : IDisposable
     {
         // ---------------- WinAPI ----------------
@@ -115,7 +123,7 @@ namespace LightBar
         public static HidDevice Open(string path)
         {
             SafeFileHandle h = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
-            if (h.IsInvalid) throw Win32("Не удалось открыть устройство");
+            if (h.IsInvalid) throw Win32(Msg.T("Не удалось открыть устройство", "Could not open the device"));
             try
             {
                 IntPtr pd;
@@ -149,7 +157,7 @@ namespace LightBar
         /// <summary>Выходной отчёт через управляющий канал (HidD_SetOutputReport). Первый байт — Report ID.</summary>
         public void SetOutputReport(byte[] report)
         {
-            if (!HidD_SetOutputReport(handle, report, report.Length)) throw Win32("Запись в лампу");
+            if (!HidD_SetOutputReport(handle, report, report.Length)) throw Win32(Msg.T("Запись в лампу", "Write to lamp"));
         }
 
         public void FlushQueue()
@@ -173,7 +181,7 @@ namespace LightBar
                     int got;
                     if (!ReadFile(handle, buf, len, IntPtr.Zero, ov))
                     {
-                        if (Marshal.GetLastWin32Error() != ERROR_IO_PENDING) throw Win32("Чтение из лампы");
+                        if (Marshal.GetLastWin32Error() != ERROR_IO_PENDING) throw Win32(Msg.T("Чтение из лампы", "Read from lamp"));
                         if (WaitForSingleObject(o.EventHandle, (uint)Math.Max(0, timeoutMs)) != WAIT_OBJECT_0)
                         {
                             CancelIo(handle);
@@ -181,7 +189,7 @@ namespace LightBar
                             return null;
                         }
                     }
-                    if (!GetOverlappedResult(handle, ov, out got, true)) throw Win32("Чтение из лампы");
+                    if (!GetOverlappedResult(handle, ov, out got, true)) throw Win32(Msg.T("Чтение из лампы", "Read from lamp"));
                     byte[] res = new byte[got];
                     Marshal.Copy(buf, res, 0, got);
                     return res;

@@ -18,7 +18,7 @@ namespace LightBar
         readonly Control ui;
 
         static readonly string[] Endpoints = {
-            "GET  /api/health                       без ключа",
+            "GET  /api/health                       no key needed",
             "GET  /api/status",
             "POST /api/white   {brightness, kelvin | cold, warm, fade}",
             "POST /api/rgb     {effect, color:'#rrggbb' | r,g,b, fade}",
@@ -28,8 +28,8 @@ namespace LightBar
             "POST /api/toggle  {fade}",
             "GET  /api/presets",
             "POST /api/preset  {name, fade}",
-            "GET  /api/lamps                        подключённые лампы",
-            "любой запрос: lamp = 'all' или серийный номер (без него — лампы, выбранные в окне)",
+            "GET  /api/lamps                        connected lamps",
+            "any request: lamp = 'all' or a serial number (without it: the lamps selected in the window)",
         };
 
         public ApiHandler(LampController lamp, Control ui)

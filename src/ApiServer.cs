@@ -108,7 +108,7 @@ namespace LightBar
             {
                 SocketException se = ex as SocketException;
                 LastError = se != null && se.SocketErrorCode == SocketError.AddressAlreadyInUse
-                    ? "порт " + port + " уже занят: его слушает другая программа или копия LightBar другого пользователя Windows"
+                    ? string.Format(L.T("порт {0} уже занят: его слушает другая программа или копия LightBar другого пользователя Windows", "port {0} is already in use: another program or another Windows user's LightBar is listening on it"), port)
                     : ex.Message;
                 running = false;
                 listener = null;
@@ -220,7 +220,7 @@ namespace LightBar
             else if (headers.TryGetValue("X-Api-Key", out auth))
                 key = auth.Trim();
             string[] hashes = keyHashes;
-            if (hashes.Length == 0) return ApiResult.Error(401, "no API keys configured: create one in LightBar → API → Ключи");
+            if (hashes.Length == 0) return ApiResult.Error(401, "no API keys configured: create one in LightBar → API → Keys");
             if (string.IsNullOrEmpty(key)) return ApiResult.Error(401, "API key required (Authorization: Bearer <key> or X-Api-Key)");
             string kh = ApiKeys.Hash(key);
             bool ok = false;

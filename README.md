@@ -10,7 +10,8 @@ Control the **ROG Aura Monitor Light Bar** (ALB01, USB `0B05:1AC8`) without Disp
 - several lamps at once: all together, or one chosen in the window, tray, API or command line;
 - starts with Windows (on by default, can be disabled);
 - command line: `lightbar.ps1`;
-- a local HTTP API protected by access keys.
+- a local HTTP API protected by access keys;
+- English or Russian interface: Settings → Language (Same as Windows, Русский, English), switches at once.
 
 ## Quick start
 
@@ -23,7 +24,7 @@ LightBar talks to the lamp directly over USB HID. No ASUS software or DLLs are r
 
 ```powershell
 .\lightbar.ps1 status
-.\lightbar.ps1 preset Ночь   # preset name as stored in settings.json
+.\lightbar.ps1 preset Night  # preset name as stored in settings.json (Ночь if it was created in Russian)
 ```
 
 ```powershell
