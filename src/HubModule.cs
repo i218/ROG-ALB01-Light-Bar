@@ -134,6 +134,7 @@ namespace LightBar
             host.Controls.Clear();
             host.Controls.Add(panel);
             host.Size = panel.Size;
+            IntPtr ph = panel.Handle;   // окно панели до первого показа вкладки: иначе lamp.Changed не дойдёт до панели и трея
             lamp.Connect();
             lamp.RestoreAfterShutdown();
             Notify();

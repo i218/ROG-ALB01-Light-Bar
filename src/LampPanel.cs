@@ -63,6 +63,14 @@ namespace LightBar
 
         public LampController Lamp { get { return lamp; } }
 
+        // Пока окна панели нет (в хабе — вкладка ещё не открывалась), обновления из lamp.Changed
+        // пропускаются; при создании окна панель догоняет текущее состояние ламп.
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            RefreshFromLamp();
+        }
+
         // ---------------- построение ----------------
         /// <summary>Пересобрать панель на текущем языке: элементы создаются заново, лампам ничего не отправляется.</summary>
         public void RebuildUi()
