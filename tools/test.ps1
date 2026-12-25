@@ -10,7 +10,8 @@
   4. Загрузка settings.json: нет файла, старый формат, недостающее поле, полный файл, повреждённый,
      пустой, от более новой версии, значения вне диапазона.
   5. Ключи API: формат, префикс, хэш, сравнение.
-  6. Документация: навигация в docs/ актуальна, вики собирается без ссылок на .md.
+  6. Модуль хаба: Describe, Start при лампах, занятых другой копией (лампы не трогаются), экспорт, stop.
+  7. Документация: навигация в docs/ актуальна, вики собирается без ссылок на .md.
 
   Лампа и сеть не нужны. Если хоть одна проверка не прошла, скрипт завершается ошибкой.
 
@@ -227,6 +228,60 @@ Test-Case 'сравнение ключей' {
 }
 
 # ---------------------------------------------------------------- документация
+Write-Host 'Модуль хаба'
+$hub = $asm.GetType('LightBar.HubModule')
+Test-Case 'HubModule.Describe: id, версия, контракт 1, без прав администратора' {
+    Assert ($null -ne $hub) 'нет типа LightBar.HubModule'
+    $d = $hub.GetMethod('Describe').Invoke($null, @())
+    Assert-Equal 'lightbar' $d['id'] 'id'
+    Assert-Equal $version $d['version'] 'version'
+    Assert-Equal 1 $d['contract'] 'contract'
+    Assert-Equal $false $d['needsAdmin'] 'needsAdmin'
+}
+Test-Case 'HubModule.Start: лампы заняты другой копией → лампы не трогаются, вкладка «Забрать в хаб», API 503' {
+    # «другая копия» — поток, который держит mutex ламп, пока идёт проверка (или запущенный LightBar, если mutex уже у него)
+    if (-not ('LightBarTest.MutexHolder' -as [type])) {
+        Add-Type -TypeDefinition @"
+namespace LightBarTest {
+    public sealed class MutexHolder : System.IDisposable {
+        readonly System.Threading.ManualResetEvent ready = new System.Threading.ManualResetEvent(false), done = new System.Threading.ManualResetEvent(false);
+        public MutexHolder(string name) {
+            System.Threading.Thread th = new System.Threading.Thread(delegate() {
+                using (System.Threading.Mutex m = new System.Threading.Mutex(false, name)) { bool own = false; try { own = m.WaitOne(0); } catch (System.Threading.AbandonedMutexException) { own = true; } ready.Set(); done.WaitOne(); if (own) m.ReleaseMutex(); }
+            });
+            th.IsBackground = true; th.Start(); ready.WaitOne();
+        }
+        public void Dispose() { done.Set(); }
+    }
+}
+"@
+    }
+    $holder = New-Object LightBarTest.MutexHolder 'Local\LightBar.Device'
+    $stop = $null
+    try {
+        $host_ = New-Object 'Collections.Generic.Dictionary[string,object]'
+        $host_['settingsPath'] = Join-Path $Work 'hub-lightbar.json'
+        $host_['language'] = 'en'
+        $e = $hub.GetMethod('Start').Invoke($null, @([Collections.Generic.IDictionary[string,object]]$host_))
+        foreach ($k in 'panel', 'tray', 'api', 'status', 'icon', 'setLanguage', 'stop') { Assert $e.ContainsKey($k) "нет экспорта $k" }
+        $stop = $e['stop']
+        $panel = $e['panel'].Invoke()
+        Assert ($panel -is [Windows.Forms.Control]) 'panel не Control'
+        Assert (@($panel.Controls | Where-Object { $_ -is [Windows.Forms.Button] }).Count -eq 1) 'нет кнопки «Забрать в хаб»'
+        Assert-Equal 2 @($e['tray'].Invoke()).Count 'пунктов трея'
+        $body = New-Object 'Collections.Generic.Dictionary[string,object]'
+        $r = $e['api'].Invoke('GET', '/api/status', $body)
+        Assert-Equal 503 $r['code'] 'код API'
+        Assert ($e['status'].Invoke() -match 'on its own') "статус: $($e['status'].Invoke())"
+        Assert (-not (Test-Path $host_['settingsPath'])) 'настройки созданы, хотя лампы не заняты'
+    }
+    finally {
+        if ($stop) { $stop.Invoke() }
+        $holder.Dispose()
+        [LightBar.L]::Set('auto') 2>$null
+    }
+}
+
 Write-Host 'Документация'
 Test-Case 'навигация в docs/ актуальна (tools\wiki.ps1 nav ничего не меняет)' {
     $copy = Join-Path $Work 'nav'
