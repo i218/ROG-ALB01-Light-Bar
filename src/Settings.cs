@@ -107,7 +107,17 @@ namespace LightBar
 
         public static string DefaultPath
         {
-            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.json"); }
+            get { return Path.Combine(ProgramFolder, "settings.json"); }
+        }
+
+        /// <summary>Папка exe этой программы. Не AppDomain.BaseDirectory: в хабе exe процесса — хаб, а эта сборка загружена из своей папки.</summary>
+        public static string ProgramFolder
+        {
+            get
+            {
+                string loc = typeof(AppSettings).Assembly.Location;   // пусто, если сборку загрузили из байтов
+                return string.IsNullOrEmpty(loc) ? AppDomain.CurrentDomain.BaseDirectory : Path.GetDirectoryName(loc);
+            }
         }
 
         /// <summary>Загрузить settings.json рядом с exe; предупреждение (если есть) показать пользователю.</summary>

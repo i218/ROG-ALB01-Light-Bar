@@ -71,7 +71,7 @@ namespace LightBar
         ApiHandler api;
         Label lblWait;
         Button btnTake;
-        bool stopped;
+        volatile bool stopped;   // api зовут из потоков сервера хаба
 
         public HubInstance(IDictionary<string, object> h)
         {
@@ -165,7 +165,8 @@ namespace LightBar
         {
             Dictionary<string, object> res = new Dictionary<string, object>();
             ApiResult r;
-            if (api == null)
+            if (stopped) r = ApiResult.Error(503, "LightBar is stopped in the hub");
+            else if (api == null)
             {
                 r = ApiResult.Error(503, "lamp unavailable: LightBar is running on its own");
             }
